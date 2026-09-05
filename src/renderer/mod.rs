@@ -214,6 +214,10 @@ pub struct Renderer {
     message_selection: Option<MessageSelection>,
     startup_messages: Vec<StartupMessage>,
     startup_message_ui_restored: bool,
+    /// Clear only `content_region` rather than the whole canvas before each frame: set by an embedding
+    /// that draws into a canvas it shares with other content. Neovide's own window leaves it false,
+    /// so its padding is cleared with the rest of the canvas.
+    pub clear_only_content_region: bool,
 }
 
 /// Results of processing the draw commands from the command channel.
@@ -264,6 +268,7 @@ impl Renderer {
             message_selection: None,
             startup_messages: Vec::new(),
             startup_message_ui_restored: false,
+            clear_only_content_region: false,
         }
     }
 
@@ -291,10 +296,17 @@ impl Renderer {
         let grid_scale = self.grid_renderer.grid_scale;
 
         let layer_grouping = self.settings.get::<RendererSettings>().experimental_layer_grouping;
-        root_canvas.clear(default_background);
+        if !self.clear_only_content_region {
+            root_canvas.clear(default_background);
+        }
         root_canvas.save();
         root_canvas.reset_matrix();
         root_canvas.clip_rect(to_skia_rect(content_region), None, Some(false));
+
+        // An embedding's region is cleared inside the clip, so the rest of a shared canvas is left alone.
+        if self.clear_only_content_region {
+            root_canvas.clear(default_background);
+        }
 
         let (root_windows, floating_layers) = {
             let (mut root_windows, mut floating_windows): (
