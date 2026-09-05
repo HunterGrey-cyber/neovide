@@ -52,6 +52,7 @@ pub mod errors;
 pub mod frame;
 #[cfg(target_os = "macos")]
 pub mod ipc;
+pub mod live_harness;
 pub mod profiling;
 pub mod renderer;
 pub mod running_tracker;
