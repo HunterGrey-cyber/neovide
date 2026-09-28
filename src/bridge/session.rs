@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context as TaskContext;
 use std::task::Poll;
+use std::task::Waker;
 
 use anyhow::Context;
 use nvim_rs::Handler;
@@ -107,9 +108,21 @@ impl HangUp {
         HangUpWriter(self.0.clone())
     }
 
-    /// Closes nvim's stdin. Idempotent.
+    /// Closes nvim's stdin. Idempotent. A pipe closes when it is dropped; a socket
+    /// (`NEOVIDE_SERVER`) is shut for writing first, since its read half keeps it open and the
+    /// server would otherwise never see this client leave.
     pub fn hang_up(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let writer = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(mut writer) = writer else { return };
+        // Shutting a socket's write side is immediate, but a split stream's write half may briefly
+        // find the read half holding their shared lock: try again for a few milliseconds.
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        for _ in 0..50 {
+            if Pin::new(&mut writer).poll_shutdown(&mut cx).is_ready() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -253,6 +266,10 @@ impl NeovimSession {
         .await;
         match handshake_res {
             Err(err) => {
+                // Close nvim's stdin before ending the child and waiting for its stderr: the child
+                // may be a launcher whose nvim holds stderr open and ends only on EOF on its stdin,
+                // which `HangUp`, holding the writer, would otherwise never give it.
+                hang_up.hang_up();
                 if let Some(mut child) = neovim_process {
                     #[cfg(target_os = "windows")]
                     {
