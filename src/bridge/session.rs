@@ -16,6 +16,12 @@ use std::process::Child;
 use std::process::ExitStatus;
 use std::process::Stdio;
 use std::time::Duration;
+use std::io::ErrorKind;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::task::Context as TaskContext;
+use std::task::Poll;
 
 use anyhow::Context;
 use nvim_rs::Handler;
@@ -81,12 +87,74 @@ fn normalize_windows_pipe_address(address: String) -> String {
     }
 }
 
+/// Closes nvim's stdin while every clone of the connection still holds its writer (neovibe).
+///
+/// An embedding ends nvim without ever sending it `:qa!`: closing its stdin makes nvim exit on EOF
+/// keeping the swap files of modified buffers (`preserve_exit`), where `:qa!` deletes them. The
+/// writer nvim-rs holds is shared by every clone of the `Neovim` handle, so dropping handles cannot
+/// close it; this owns the real writer and hands nvim-rs a proxy, so [`HangUp::hang_up`] can drop
+/// the real one -- closing the pipe -- whatever still holds the proxy. Writes after it fail with
+/// `BrokenPipe`.
+#[derive(Clone)]
+pub struct HangUp(Arc<Mutex<Option<BoxedWriter>>>);
+
+impl HangUp {
+    fn new(writer: BoxedWriter) -> Self {
+        Self(Arc::new(Mutex::new(Some(writer))))
+    }
+
+    fn writer(&self) -> HangUpWriter {
+        HangUpWriter(self.0.clone())
+    }
+
+    /// Closes nvim's stdin. Idempotent.
+    pub fn hang_up(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+struct HangUpWriter(Arc<Mutex<Option<BoxedWriter>>>);
+
+impl HangUpWriter {
+    fn with<T>(
+        &self,
+        f: impl FnOnce(Pin<&mut BoxedWriter>) -> Poll<Result<T>>,
+        hung_up: impl FnOnce() -> Poll<Result<T>>,
+    ) -> Poll<Result<T>> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(writer) => f(Pin::new(writer)),
+            None => hung_up(),
+        }
+    }
+}
+
+impl AsyncWrite for HangUpWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize>> {
+        self.with(|w| w.poll_write(cx, buf), || Poll::Ready(Err(ErrorKind::BrokenPipe.into())))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
+        self.with(|w| w.poll_flush(cx), || Poll::Ready(Err(ErrorKind::BrokenPipe.into())))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
+        self.with(|w| w.poll_shutdown(cx), || Poll::Ready(Ok(())))
+    }
+}
+
 /// A handshaken RPC connection, before or after `nvim_ui_attach`. `NeovimSession::new`
 /// creates it. `bridge::run` consumes it after attachment. A server connection
 /// has no child or stderr reader. An embedded connection holds both until
 /// `supervise_process` transfers them to a separate task.
 pub struct NeovimSession {
     pub neovim: Neovim<NeovimWriter>,
+    /// Closes nvim's stdin (neovibe; [`HangUp`]).
+    pub hang_up: HangUp,
     pub io_handle: JoinHandle<std::result::Result<(), Box<LoopError>>>,
     pub neovim_process: Option<Child>,
     pub stderr_task: Option<JoinHandle<Vec<String>>>,
@@ -155,6 +223,8 @@ impl NeovimSession {
         #[cfg(not(target_os = "windows"))]
         let stdin_fd = instance.forward_stdin();
         let (reader, writer, stderr_reader, neovim_process) = instance.connect().await?;
+        let hang_up = HangUp::new(writer);
+        let writer = hang_up.writer();
         // Drain stderr from the embedded child until the pipe closes. Only the
         // last few lines are retained for a failed handshake. The supervisor
         // owns the task later.
@@ -219,6 +289,7 @@ impl NeovimSession {
 
                 Ok(Self {
                     neovim,
+                    hang_up,
                     io_handle,
                     neovim_process,
                     stderr_task,
