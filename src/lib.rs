@@ -48,6 +48,7 @@ pub mod cmd_line;
 pub mod demo_harness;
 pub mod dimensions;
 pub mod editor;
+pub mod embed;
 pub mod errors;
 pub mod frame;
 #[cfg(target_os = "macos")]
