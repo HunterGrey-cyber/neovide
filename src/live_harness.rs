@@ -47,6 +47,9 @@
 //! [`LiveHarnessOptions::startup_message_capture`] — that field's doc has the measurement and the
 //! cost.
 use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::{Rc, Weak},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -63,7 +66,10 @@ use winit::{
 };
 
 use crate::{
-    bridge::{NeovimHandler, NeovimRuntime, OpenMode, ParallelCommand, SerialCommand, send_ui},
+    bridge::{
+        NeovimHandler, NeovimRuntime, OpenMode, ParallelCommand, SerialCommand, send_ui,
+        unregister_route_handler,
+    },
     clipboard::{Clipboard, ClipboardHandle},
     cmd_line::CmdLineSettings,
     renderer::{
@@ -178,13 +184,12 @@ impl Default for LiveHarnessOptions {
     }
 }
 
-/// The [`ApplicationHandler`] side of [`LiveHarness`]: the whole "turn an arriving `EventPayload`
-/// into renderer state" seam, reproduced from what `WinitWindowWrapper`/`Application` do for a
+/// One harness's per-route state: the whole "turn an arriving `EventPayload` into renderer state"
+/// seam, fed by [`RouteDispatcher`], reproduced from what `WinitWindowWrapper`/`Application` do for a
 /// real window today (see this module's doc for exactly what is, and isn't, reproduced).
 struct RouteEventHandler {
     renderer: Renderer,
     neovim_handler: NeovimHandler,
-    route_id: RouteId,
     /// Set once a [`DrawCommandResult::should_show`] is observed — the same signal real Neovide
     /// uses to decide it's safe to first reveal its window
     /// (`WinitWindowWrapper::handle_draw_commands`'s `UIState::Initing -> FirstFrame`
@@ -196,26 +201,11 @@ struct RouteEventHandler {
     neovim_exited: bool,
 }
 
-impl ApplicationHandler<EventPayload> for RouteEventHandler {
-    // Never called: this harness never creates a winit `Window` for the event loop to resume/
-    // deliver window events to — an external host owns its own GL surface instead, exactly like
-    // `DemoHarness`'s caller does. Required only to satisfy the trait.
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
-    fn window_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        _event: WindowEvent,
-    ) {
-    }
-
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: EventPayload) {
-        let EventPayload { payload, target } = event;
+impl RouteEventHandler {
+    /// Applies one event already known to be for this route (see [`RouteDispatcher`]).
+    fn handle(&mut self, payload: UserEvent) {
         match payload {
             UserEvent::DrawCommandBatch(batch) => {
-                if !matches!(target, EventTarget::Route(route_id) if route_id == self.route_id) {
-                    return;
-                }
                 let mut result = self.renderer.handle_draw_commands(batch);
                 flush_startup_messages_if_ready(&mut result, &self.neovim_handler);
                 self.is_ready |= result.should_show;
@@ -231,11 +221,111 @@ impl ApplicationHandler<EventPayload> for RouteEventHandler {
                 // failures (missing/too-old nvim, tokio runtime build failure, ...) synchronously
                 // as an `Err` from `LiveHarness::new`/`with_options` instead. Logged (not silently
                 // dropped) in case that ever changes rather than exposed as public API for a path
-                // that provably never fires today — see this phase's report for the parallel to
-                // the baseline report's own §b finding (a real, currently-dead match arm).
+                // that provably never fires today.
                 log::warn!("[LiveHarness] unexpected UserEvent::NeovimLaunchError: {message}");
             }
             _ => {}
+        }
+    }
+}
+
+/// The routes registered on a [`SharedEventLoop`], by the `RouteId` their nvim's events carry.
+/// Weak, so a harness that is dropped without deregistering cannot be kept alive by the loop.
+type RouteTable = RefCell<HashMap<RouteId, Weak<RefCell<RouteEventHandler>>>>;
+
+/// The one headless winit `EventLoop` every [`LiveHarness`] on this thread shares (neovibe).
+/// winit allows a single `EventLoop` per process (`EventLoopError::RecreationAttempt` on a second
+/// `build`), so a harness that built its own made a second editor, or a fresh one after the first
+/// nvim quit, impossible. The loop is built by the first harness and then lives as long as the
+/// thread; each harness only adds and removes its route. Every nvim's events already name their
+/// route (`EventPayload::for_route`), which is what lets one loop serve them all.
+struct SharedEventLoop {
+    event_loop: RefCell<EventLoop<EventPayload>>,
+    routes: RouteTable,
+}
+
+thread_local! {
+    /// Never cleared: the loop cannot be rebuilt once dropped, so it stays for the thread's life.
+    static SHARED_EVENT_LOOP: RefCell<Option<Rc<SharedEventLoop>>> = const { RefCell::new(None) };
+}
+
+impl SharedEventLoop {
+    /// This thread's loop, built on first use. winit builds an `EventLoop` only on the main thread
+    /// (on Linux unless told otherwise), so in practice that is the thread every harness lives on.
+    fn get() -> Rc<SharedEventLoop> {
+        SHARED_EVENT_LOOP.with(|cell| {
+            cell.borrow_mut()
+                .get_or_insert_with(|| {
+                    Rc::new(SharedEventLoop {
+                        event_loop: RefCell::new(create_event_loop()),
+                        routes: RefCell::new(HashMap::new()),
+                    })
+                })
+                .clone()
+        })
+    }
+
+    /// Drains what is queued, waiting at most `timeout` for more, and hands each event to the
+    /// harness whose route it names -- whichever harness asked for the pump. A host with several
+    /// harnesses therefore sees every one of them advance on any one's pump, and reads each one's
+    /// own counters to learn which changed.
+    fn pump(&self, timeout: Duration) {
+        let mut dispatcher = RouteDispatcher { routes: &self.routes };
+        self.event_loop.borrow_mut().pump_app_events(Some(timeout), &mut dispatcher);
+    }
+
+    fn register(&self, route_id: RouteId, state: &Rc<RefCell<RouteEventHandler>>) {
+        self.routes.borrow_mut().insert(route_id, Rc::downgrade(state));
+    }
+
+    fn deregister(&self, route_id: RouteId) {
+        self.routes.borrow_mut().remove(&route_id);
+    }
+}
+
+/// The [`ApplicationHandler`] the shared loop is pumped with: routes each `EventPayload` to the
+/// harness registered for its target. A route nobody holds any more (a harness already shut
+/// down, whose nvim still had something in flight) is dropped.
+struct RouteDispatcher<'a> {
+    routes: &'a RouteTable,
+}
+
+impl RouteDispatcher<'_> {
+    fn route(&self, route_id: RouteId) -> Option<Rc<RefCell<RouteEventHandler>>> {
+        self.routes.borrow().get(&route_id).and_then(Weak::upgrade)
+    }
+}
+
+impl ApplicationHandler<EventPayload> for RouteDispatcher<'_> {
+    // Never called: no winit `Window` is ever created on this loop -- an external host owns its
+    // own GL surface instead, exactly like `DemoHarness`'s caller does. Required only to satisfy
+    // the trait.
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        _event: WindowEvent,
+    ) {
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: EventPayload) {
+        let EventPayload { payload, target } = event;
+        match target {
+            EventTarget::Route(route_id) => {
+                if let Some(state) = self.route(route_id) {
+                    state.borrow_mut().handle(payload);
+                }
+            }
+            EventTarget::All => {
+                let states: Vec<_> =
+                    self.routes.borrow().values().filter_map(Weak::upgrade).collect();
+                for state in states {
+                    state.borrow_mut().handle(payload.clone());
+                }
+            }
+            // There are no windows here, and no harness is "the focused one" to winit.
+            EventTarget::Window(_) | EventTarget::Focused => {}
         }
     }
 }
@@ -295,8 +385,9 @@ fn flush_startup_messages_if_ready(result: &mut DrawCommandResult, neovim_handle
 /// dropping without calling it first falls back to the same sequence from `Drop`, but see
 /// `shutdown`'s own doc for why that fallback is the less defensible choice.
 pub struct LiveHarness {
-    event_loop: EventLoop<EventPayload>,
-    state: RouteEventHandler,
+    shared: Rc<SharedEventLoop>,
+    route_id: RouteId,
+    state: Rc<RefCell<RouteEventHandler>>,
     neovim_handler: NeovimHandler,
     runtime: NeovimRuntime,
     // `Some` until `shutdown` drops it (while the event loop is still alive — see `shutdown`'s own
@@ -364,9 +455,10 @@ impl LiveHarness {
         Self::with_options(LiveHarnessOptions { os_scale_factor, ..Default::default() })
     }
 
-    /// Builds a headless `winit::event_loop::EventLoop<EventPayload>` (via
-    /// [`crate::window::create_event_loop`] — the exact function the real `neovide` binary calls
-    /// — no window ever created on it), a real [`ClipboardHandle`] wired through it, and a real
+    /// Joins this thread's shared headless `winit::event_loop::EventLoop<EventPayload>` (built on
+    /// first use via [`crate::window::create_event_loop`] — the exact function the real `neovide`
+    /// binary calls — no window ever created on it; see [`SharedEventLoop`]) under a fresh
+    /// `RouteId`, a real [`ClipboardHandle`] wired through it, and a real
     /// `nvim --embed` connection via [`bridge::NeovimRuntime::launch`] with `OpenMode::None`
     /// ("launch a blank embedded instance" — the same semantically-minimal choice the baseline
     /// report confirmed), then a bare [`Renderer`] to receive that session's redraw traffic.
@@ -388,8 +480,8 @@ impl LiveHarness {
             startup_message_capture,
         } = options;
 
-        let event_loop = create_event_loop();
-        let proxy = event_loop.create_proxy();
+        let shared = SharedEventLoop::get();
+        let proxy = shared.event_loop.borrow().create_proxy();
 
         let settings = Arc::new(Settings::new());
         settings.register::<WindowSettings>();
@@ -433,7 +525,7 @@ impl LiveHarness {
 
         // Needs the `EventLoop` for the Wayland/X11 display handle even though no window exists —
         // confirmed by the baseline report and `Clipboard::new`'s own signature.
-        let clipboard = Clipboard::new(&event_loop);
+        let clipboard = Clipboard::new(&shared.event_loop.borrow());
         let clipboard_handle = ClipboardHandle::new(&clipboard);
 
         let mut runtime = NeovimRuntime::new(clipboard_handle)
@@ -458,16 +550,19 @@ impl LiveHarness {
 
         let renderer = Renderer::new(os_scale_factor, config, settings.clone());
 
+        let state = Rc::new(RefCell::new(RouteEventHandler {
+            renderer,
+            neovim_handler: neovim_handler.clone(),
+            is_ready: false,
+            redraw_batches_seen: 0,
+            neovim_exited: false,
+        }));
+        shared.register(route_id, &state);
+
         Ok(LiveHarness {
-            event_loop,
-            state: RouteEventHandler {
-                renderer,
-                neovim_handler: neovim_handler.clone(),
-                route_id,
-                is_ready: false,
-                redraw_batches_seen: 0,
-                neovim_exited: false,
-            },
+            shared,
+            route_id,
+            state,
             neovim_handler,
             runtime,
             clipboard: Some(clipboard),
@@ -489,18 +584,22 @@ impl LiveHarness {
     /// idle callback that runs more often than paints, for lower input-round-trip latency).
     /// Pumping redundantly is harmless.
     pub fn pump(&mut self, timeout: Duration) {
-        self.event_loop.pump_app_events(Some(timeout), &mut self.state);
+        self.shared.pump(timeout);
     }
 
     /// neovibe: the headless event loop's own fd (winit's calloop epoll fd), readable whenever an
     /// `EventPayload` -- a redraw batch, a setting change, nvim's exit -- is waiting. A host that
     /// registers it with its own main loop can call [`pump`](Self::pump) the moment one arrives
-    /// instead of on a timer (winit documents this use on `EventLoop`'s `AsFd`). The fd belongs
-    /// to this harness: stop watching it before the harness is dropped.
+    /// instead of on a timer (winit documents this use on `EventLoop`'s `AsFd`). The loop, and so
+    /// this fd, is shared by every harness on the thread and outlives each of them: the same
+    /// number comes back from every harness, and a pump through any one of them applies every
+    /// harness's pending events. A host with several harnesses watches it once and, when it fires,
+    /// checks each harness's [`redraw_batches_seen`](Self::redraw_batches_seen) and
+    /// [`has_neovim_exited`](Self::has_neovim_exited).
     #[cfg(target_os = "linux")]
     pub fn event_loop_fd(&self) -> std::os::fd::RawFd {
         use std::os::fd::AsRawFd;
-        self.event_loop.as_raw_fd()
+        self.shared.event_loop.borrow().as_raw_fd()
     }
 
     /// Advances animation state and paints one frame into `canvas` — the exact per-frame sequence
@@ -537,7 +636,8 @@ impl LiveHarness {
         let scale_factor_changed =
             self.apply_scale_factor_setting() | std::mem::take(&mut self.os_scale_redraw_pending);
 
-        let renderer = &mut self.state.renderer;
+        let mut state = self.state.borrow_mut();
+        let renderer = &mut state.renderer;
         renderer.prepare_frame();
 
         let grid_scale = renderer.grid_renderer.grid_scale;
@@ -671,7 +771,7 @@ impl LiveHarness {
     /// [`resize_grid`](Self::resize_grid) — e.g. `pixel_size / harness.grid_scale()` (see
     /// `units::GridScale`'s `Div` impl) gives a `GridSize<f32>` to floor and clamp.
     pub fn grid_scale(&self) -> GridScale {
-        self.state.renderer.grid_renderer.grid_scale
+        self.state.borrow().renderer.grid_renderer.grid_scale
     }
 
     /// The top-left corner of the cursor's current *destination* cell, in the same pixel space the
@@ -697,14 +797,14 @@ impl LiveHarness {
     /// Added for neovibe's P4 (IME candidate-window placement); a thin read-only geometry getter,
     /// deliberately within the fork's own surface/geometry divergence budget.
     pub fn cursor_pixel_position(&self) -> PixelPos<f32> {
-        self.state.renderer.get_cursor_destination()
+        self.state.borrow().renderer.get_cursor_destination()
     }
 
     /// The live grid size currently in effect, as last established by redraw traffic — the same
     /// value [`render_frame`](Self::render_frame) falls back to when its own `content_region`
     /// argument is `None`.
     pub fn get_grid_size(&self) -> GridSize<u32> {
-        self.state.renderer.get_grid_size()
+        self.state.borrow().renderer.get_grid_size()
     }
 
     /// Asks nvim to resize its own UI grid to `grid_size` (clamped via
@@ -770,7 +870,7 @@ impl LiveHarness {
             return;
         }
         self.last_focus = Some(focused);
-        self.state.renderer.handle_event(&WindowEvent::Focused(focused));
+        self.state.borrow_mut().renderer.handle_event(&WindowEvent::Focused(focused));
         let command = if focused { ParallelCommand::FocusGained } else { ParallelCommand::FocusLost };
         send_ui(command, &self.neovim_handler);
     }
@@ -842,7 +942,7 @@ impl LiveHarness {
             return false;
         }
         self.last_user_scale_factor = Some(current);
-        self.state.renderer.sync_scale_factor();
+        self.state.borrow_mut().renderer.sync_scale_factor();
         self.scale_factor_resyncs += 1;
         true
     }
@@ -862,7 +962,7 @@ impl LiveHarness {
     /// `g:neovide_scale_factor` (the *user* zoom); the renderer's actual cell size is their
     /// product (`renderer::Renderer`'s private `update_scale_factor`).
     pub fn os_scale_factor(&self) -> f64 {
-        self.state.renderer.os_scale_factor
+        self.state.borrow().renderer.os_scale_factor
     }
 
     /// Re-rasterizes at a new OS/display scale (neovibe, v1 P2): the counterpart to
@@ -894,10 +994,12 @@ impl LiveHarness {
         if !os_scale_factor.is_finite() || os_scale_factor <= 0.0 {
             return false;
         }
-        if os_scale_factor.to_bits() == self.state.renderer.os_scale_factor.to_bits() {
+        let mut state = self.state.borrow_mut();
+        if os_scale_factor.to_bits() == state.renderer.os_scale_factor.to_bits() {
             return false;
         }
-        self.state.renderer.handle_os_scale_factor_change(os_scale_factor);
+        state.renderer.handle_os_scale_factor_change(os_scale_factor);
+        drop(state);
         self.os_scale_redraw_pending = true;
         self.os_scale_factor_resyncs += 1;
         true
@@ -925,21 +1027,21 @@ impl LiveHarness {
     /// `WinitWindowWrapper::handle_draw_commands` uses for its own `UIState::Initing ->
     /// FirstFrame` transition). Monotonic: never goes back to `false`.
     pub fn is_ready(&self) -> bool {
-        self.state.is_ready
+        self.state.borrow().is_ready
     }
 
     /// Count of `DrawCommandBatch` events applied so far — increases whenever new redraw traffic
     /// has been applied to the renderer since construction. A cheap "did anything new happen"
     /// signal; a host that just repaints unconditionally every frame doesn't need this.
     pub fn redraw_batches_seen(&self) -> u64 {
-        self.state.redraw_batches_seen
+        self.state.borrow().redraw_batches_seen
     }
 
     /// Whether a real `UserEvent::NeovimExited` has been observed — nvim's child process/IO
     /// stream finished (`bridge::mod::run`'s own doc). Also `true` after
     /// [`shutdown`](Self::shutdown) observed it.
     pub fn has_neovim_exited(&self) -> bool {
-        self.state.neovim_exited
+        self.state.borrow().neovim_exited
     }
 
     /// Closes nvim's stdin (neovibe, 2026-09-27): nvim exits on EOF, keeping the swap files of its
@@ -976,11 +1078,15 @@ impl LiveHarness {
         self.hang_up();
 
         let deadline = Instant::now() + SHUTDOWN_WAIT;
-        while !self.state.neovim_exited && Instant::now() < deadline {
-            self.event_loop.pump_app_events(Some(Duration::from_millis(20)), &mut self.state);
+        while !self.has_neovim_exited() && Instant::now() < deadline {
+            self.shared.pump(Duration::from_millis(20));
         }
-        let exited = self.state.neovim_exited;
+        let exited = self.has_neovim_exited();
 
+        // The loop is shared and stays; only this route leaves it, and the bridge's process-wide
+        // handler table forgets this nvim so nothing route-agnostic is sent to a closed connection.
+        self.shared.deregister(self.route_id);
+        unregister_route_handler(self.route_id);
         self.clipboard.take();
         self.runtime.shutdown_timeout(Duration::from_millis(500));
 
