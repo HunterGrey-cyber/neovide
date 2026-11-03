@@ -56,8 +56,8 @@ local function get_clipboard(register)
     end
 end
 
--- Quit when Command+Q is pressed on macOS
-if vim.fn.has("macunix") then
+-- Quit when Command+Q is pressed on macOS. `has()` answers 0 or 1, and 0 is true in Lua.
+if vim.fn.has("macunix") == 1 then
     vim.keymap.set({ "n", "i", "c", "v", "o", "t", "l" }, "<D-q>", function()
         rpcnotify("neovide.exec_detach_handler")
     end)
