@@ -343,8 +343,13 @@ impl SessionLeaving {
         }
     }
 
-    /// What the session's end means, once.
-    fn ended(&mut self) -> Option<Left> { self.pending.take().map(|(_, left)| left) }
+    /// What the session's end means, once. An end this side made by hanging up reports nothing:
+    /// a restart an unsaved buffer refused may still be pending (its abort not seen yet), and a
+    /// host that left on its own has nothing of nvim's to follow.
+    fn ended(&mut self, hung_up_here: bool) -> Option<Left> {
+        let left = self.pending.take().map(|(_, left)| left);
+        if hung_up_here { None } else { left }
+    }
 }
 
 /// One harness's per-route state: the whole "turn an arriving `EventPayload` into renderer state"
@@ -369,6 +374,8 @@ struct RouteEventHandler {
     /// end it and are reported rather than ignored.
     attach_mode: bool,
     leaving: SessionLeaving,
+    /// The session's hang-up, to tell an end the host chose from one nvim chose.
+    hang_up: Option<crate::bridge::session::HangUp>,
     events: VecDeque<LiveEvent>,
 }
 
@@ -385,7 +392,8 @@ impl RouteEventHandler {
             }
             UserEvent::NeovimExited => {
                 self.neovim_exited = true;
-                if let Some(left) = self.leaving.ended() {
+                let hung_up_here = self.hang_up.as_ref().is_some_and(|h| h.hung_up());
+                if let Some(left) = self.leaving.ended(hung_up_here) {
                     self.events.push_back(LiveEvent::SessionLeft(left));
                 }
             }
@@ -728,6 +736,7 @@ impl LiveHarness {
             font_changed_pending: false,
             attach_mode: attach_to.is_some(),
             leaving: SessionLeaving::default(),
+            hang_up: runtime.hang_up_handle(),
             events: VecDeque::new(),
         }));
         shared.register(route_id, &state);
@@ -1394,24 +1403,24 @@ mod tests {
     #[test]
     fn a_transition_is_reported_at_the_sessions_end_and_dropped_on_an_abort() {
         let mut left = SessionLeaving::default();
-        assert_eq!(left.ended(), None, "an end with nothing announced");
+        assert_eq!(left.ended(false), None, "an end with nothing announced");
 
         left.announced(1, restart("/run/a.sock"));
         left.aborted(1);
-        assert_eq!(left.ended(), None, "a refused restart was reported");
+        assert_eq!(left.ended(false), None, "a refused restart was reported");
 
         left.announced(2, restart("/run/a.sock"));
         left.aborted(1);
         assert_eq!(
-            left.ended(),
+            left.ended(false),
             Some(Left::Restart { addr: Some("/run/a.sock".to_owned()) }),
             "an abort of an earlier restart dropped a later one"
         );
-        assert_eq!(left.ended(), None, "an end was reported twice");
+        assert_eq!(left.ended(false), None, "an end was reported twice");
 
         left.announced(3, restart(""));
         assert_eq!(
-            left.ended(),
+            left.ended(false),
             Some(Left::Restart { addr: None }),
             "an empty address is no address"
         );
@@ -1419,7 +1428,21 @@ mod tests {
         left.announced(4, restart("/run/a.sock"));
         left.announced(5, connect("/run/b.sock"));
         left.aborted(5);
-        assert_eq!(left.ended(), Some(Left::Connect), "a connect is not a restart to abort");
+        assert_eq!(left.ended(false), Some(Left::Connect), "a connect is not a restart to abort");
+    }
+
+    /// The host's own hang-up ends the session whatever nvim announced: a restart an unsaved buffer
+    /// refused can still be pending when no abort was seen yet, and it must not be reported as a
+    /// restart that happened.
+    #[test]
+    fn an_end_this_side_hung_up_reports_no_transition() {
+        let mut left = SessionLeaving::default();
+        left.announced(1, restart("/run/a.sock"));
+        assert_eq!(left.ended(true), None, "a pending restart was reported after the host hung up");
+        assert_eq!(left.ended(false), None, "the dropped restart came back");
+
+        left.announced(2, connect("/run/b.sock"));
+        assert_eq!(left.ended(true), None, "a pending connect was reported after the host hung up");
     }
 
     #[test]

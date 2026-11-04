@@ -120,6 +120,10 @@ impl HangUp {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+
+    /// Whether this side closed the connection ([`hang_up`](Self::hang_up)); an end nvim chose
+    /// itself leaves it `false`.
+    pub fn hung_up(&self) -> bool { self.0.lock().unwrap_or_else(|e| e.into_inner()).is_none() }
 }
 
 struct HangUpWriter(Arc<Mutex<Option<BoxedWriter>>>);
@@ -546,6 +550,7 @@ mod tests {
 
     #[cfg(windows)]
     use super::BoxedReader;
+    use super::HangUp;
     use super::NeovimInstance;
     #[cfg(not(target_os = "windows"))]
     use super::NeovimSession;
@@ -554,6 +559,17 @@ mod tests {
     use super::normalize_windows_pipe_address;
     #[cfg(not(target_os = "windows"))]
     use super::spawn_process_supervisor;
+
+    #[test]
+    fn hung_up_is_true_only_after_this_side_hangs_up() {
+        let hang_up = HangUp::new(Box::new(tokio::io::sink()));
+        let clone = hang_up.clone();
+        assert!(!hang_up.hung_up(), "an open connection reads as hung up");
+        clone.hang_up();
+        assert!(hang_up.hung_up(), "a clone's hang-up is not seen by the handle it came from");
+        hang_up.hang_up();
+        assert!(hang_up.hung_up(), "a second hang-up reopened the connection");
+    }
 
     #[cfg(windows)]
     struct CaptureReader {
