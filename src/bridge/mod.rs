@@ -81,6 +81,13 @@ use crate::window::WindowSettings;
 
 const NEOVIM_REQUIRED_VERSION: (u64, u64, u64) = (0, 12, 0);
 
+/// The startup-message capture needs nvim 0.12: on 0.10 and 0.11 its external cmdline startup
+/// prompts can block before a window has rendered, so those keep the built-in message UI. Only an
+/// embedding that lowered the floor (`CmdLineSettings::minimum_nvim_version`) meets them.
+fn supports_startup_message_capture(version: &api_info::ApiVersion) -> bool {
+    version.has_version(0, 12, 0, Some(0))
+}
+
 macro_rules! nvim_dict {
     ( $( $key:expr => $value:expr ),* $(,)? ) => {
         vec![
@@ -268,15 +275,16 @@ async fn create_neovim_session(
 
     handler.update_server_address(server_address);
 
-    let (major, minor, patch) = NEOVIM_REQUIRED_VERSION;
+    let cmdline_settings = settings.get::<CmdLineSettings>();
+
+    let (major, minor, patch) =
+        cmdline_settings.minimum_nvim_version.unwrap_or(NEOVIM_REQUIRED_VERSION);
     if !api_information.version.has_version(major, minor, patch, Some(0)) {
         let found = api_information.version.string;
         bail!(
             "Neovide requires nvim version {major}.{minor}.{patch} or higher, but {found} was detected. Download the latest version here https://github.com/neovim/neovim/wiki/Installing-Neovim"
         );
     }
-
-    let cmdline_settings = settings.get::<CmdLineSettings>();
 
     // This is too verbose to keep enabled all the time
     // log::info!("Api information {:#?}", api_information);
@@ -301,7 +309,8 @@ async fn create_neovim_session(
     settings.read_initial_values(&session.neovim).await?;
     set_background_if_allowed(background, &session.neovim).await;
 
-    let capture_startup_messages = cmdline_settings.startup_message_capture;
+    let capture_startup_messages = cmdline_settings.startup_message_capture
+        && supports_startup_message_capture(&api_information.version);
     if capture_startup_messages {
         let pre_attach_cmdheight = session
             .neovim
@@ -597,11 +606,38 @@ impl Drop for NeovimRuntime {
 #[cfg(test)]
 mod tests {
     use super::SessionTarget;
+    use super::api_info::ApiVersion;
+    use super::supports_startup_message_capture;
     use super::neovim_instance;
     use crate::bridge::OpenMode;
     use crate::bridge::session::NeovimInstance;
     use crate::cmd_line::CmdLineSettings;
     use crate::settings::Settings;
+
+    fn version(minor: u64, prerelease: Option<u64>) -> ApiVersion {
+        ApiVersion {
+            major: 0,
+            minor,
+            patch: 0,
+            prerelease: prerelease.is_some(),
+            api_level: 0,
+            api_compatible: 0,
+            api_prerelease: false,
+            prerelease_version: prerelease.unwrap_or(0),
+            prerelease_commit: String::new(),
+            string: String::new(),
+        }
+    }
+
+    #[test]
+    fn startup_message_capture_needs_nvim_0_12() {
+        assert!(!supports_startup_message_capture(&version(10, None)));
+        assert!(!supports_startup_message_capture(&version(11, None)));
+        assert!(!supports_startup_message_capture(&version(11, Some(500))));
+        assert!(supports_startup_message_capture(&version(12, Some(1))));
+        assert!(supports_startup_message_capture(&version(12, None)));
+        assert!(supports_startup_message_capture(&version(13, None)));
+    }
 
     #[tokio::test]
     async fn fresh_embedded_ignores_startup_server() {

@@ -296,6 +296,14 @@ pub struct CmdLineSettings {
     /// preserves the environment; nothing depends on that today.
     #[arg(skip)]
     pub child_env: Vec<(String, String)>,
+
+    /// The oldest nvim a session accepts, as `(major, minor, patch)`; `None` keeps Neovide's own
+    /// requirement (`bridge::NEOVIM_REQUIRED_VERSION`). Not a command-line flag: an embedding host
+    /// that has tested an older nvim (see `LiveHarnessOptions::minimum_nvim_version`) lowers it
+    /// for its own sessions. Below 0.12 the startup-message capture stays off whatever
+    /// `startup_message_capture` says.
+    #[arg(skip)]
+    pub minimum_nvim_version: Option<(u64, u64, u64)>,
 }
 
 // geometry, size and maximized are mutually exclusive

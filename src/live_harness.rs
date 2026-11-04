@@ -169,6 +169,11 @@ pub struct LiveHarnessOptions {
     /// to avoid. A host whose config externalises messages never sees that prompt anyway, because
     /// its own handler takes the message first.
     pub startup_message_capture: bool,
+    /// The oldest nvim this harness accepts, as `(major, minor, patch)`. `None` keeps Neovide's
+    /// own requirement (0.12). A host that supports an older nvim sets its floor here; such an
+    /// nvim gets everything that does not need 0.12, and the startup-message capture stays off
+    /// below 0.12. Forwarded to [`crate::cmd_line::CmdLineSettings::minimum_nvim_version`].
+    pub minimum_nvim_version: Option<(u64, u64, u64)>,
 }
 
 impl Default for LiveHarnessOptions {
@@ -180,6 +185,7 @@ impl Default for LiveHarnessOptions {
             extra_nvim_args: Vec::new(),
             child_env: Vec::new(),
             startup_message_capture: true,
+            minimum_nvim_version: None,
         }
     }
 }
@@ -478,6 +484,7 @@ impl LiveHarness {
             extra_nvim_args,
             child_env,
             startup_message_capture,
+            minimum_nvim_version,
         } = options;
 
         let shared = SharedEventLoop::get();
@@ -521,6 +528,7 @@ impl LiveHarness {
         // never affect another harness or the host process. `true` (the `LiveHarnessOptions`
         // default) leaves this exactly as `CmdLineSettings::default()` already had it.
         cmdline_settings.startup_message_capture = startup_message_capture;
+        cmdline_settings.minimum_nvim_version = minimum_nvim_version;
         settings.set(&cmdline_settings);
 
         // Needs the `EventLoop` for the Wayland/X11 display handle even though no window exists —
