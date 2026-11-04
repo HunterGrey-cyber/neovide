@@ -221,6 +221,9 @@ struct RouteEventHandler {
     /// signal for a host that wants one without an async round-trip into nvim.
     redraw_batches_seen: u64,
     neovim_exited: bool,
+    /// A batch changed the font (`guifont`, `linespace`, ...): the next frame re-records every line,
+    /// as Neovide's own window does after `DrawCommandResult::font_changed`.
+    font_changed_pending: bool,
 }
 
 impl RouteEventHandler {
@@ -231,6 +234,7 @@ impl RouteEventHandler {
                 let mut result = self.renderer.handle_draw_commands(batch);
                 flush_startup_messages_if_ready(&mut result, &self.neovim_handler);
                 self.is_ready |= result.should_show;
+                self.font_changed_pending |= result.font_changed;
                 self.redraw_batches_seen += 1;
             }
             UserEvent::NeovimExited => self.neovim_exited = true,
@@ -575,6 +579,7 @@ impl LiveHarness {
             is_ready: false,
             redraw_batches_seen: 0,
             neovim_exited: false,
+            font_changed_pending: false,
         }));
         shared.register(route_id, &state);
 
@@ -654,6 +659,7 @@ impl LiveHarness {
             self.apply_scale_factor_setting() | std::mem::take(&mut self.os_scale_redraw_pending);
 
         let mut state = self.state.borrow_mut();
+        let font_changed = std::mem::take(&mut state.font_changed_pending);
         let renderer = &mut state.renderer;
         renderer.prepare_frame();
 
@@ -676,8 +682,9 @@ impl LiveHarness {
         // never get redrawn at all. An OS-scale change (`set_os_scale_factor`, neovibe v1 P2)
         // leaves the integer grid unchanged by construction too -- the logical widget size did not
         // move, only the cell size did -- so it needs exactly the same forced redraw, and
-        // `os_scale_redraw_pending` folds into this same flag for that reason.
-        renderer.prepare_lines(scale_factor_changed);
+        // `os_scale_redraw_pending` folds into this same flag for that reason, and a font change
+        // (the standalone case itself) too.
+        renderer.prepare_lines(scale_factor_changed || font_changed);
         // With no region the harness owns the grid's own rectangle from the canvas origin.
         let pixel_region = content_region.copied().unwrap_or(grid_rect * grid_scale);
         renderer.draw_frame(canvas, &pixel_region, dt);
