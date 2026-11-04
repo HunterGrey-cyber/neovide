@@ -5,6 +5,7 @@
 ---@field register_clipboard boolean
 ---@field register_right_click boolean
 ---@field remote boolean
+---@field attached boolean
 ---@field enable_focus_command boolean
 ---@field global_variable_settings string[]
 ---@field option_settings string[]
@@ -15,12 +16,43 @@ local args = ...
 local M = {}
 M.private = {}
 
+-- Attach mode: the nvim was running before this UI came and goes on after it. `attach_record.lua`
+-- ran first and records what is set below, so its cleanup can put the nvim back as it was.
+local attach = nil
+if args.attached then
+    local record = rawget(_G, "__neovide_attach")
+    if type(record) == "table" and record.chan == args.neovide_channel_id then
+        attach = record
+    end
+end
+
+-- Every autocommand made here outside a group of its own is in this one, so a second run of this
+-- file (another attach) replaces them instead of adding to them.
+local neovide_group = vim.api.nvim_create_augroup("Neovide", { clear = true })
+
 vim.g.neovide_channel_id = args.neovide_channel_id
 vim.g.neovide_version = args.neovide_version
 
+local function set_option(name, value)
+    vim.o[name] = value
+    if attach then
+        attach.option_set(name, value)
+    end
+end
+
+local function create_command(name, callback, opts)
+    if attach and not attach.may_define(name) then
+        return
+    end
+    vim.api.nvim_create_user_command(name, callback, opts)
+    if attach then
+        attach.defined(name)
+    end
+end
+
 -- Set some basic rendering options.
-vim.o.lazyredraw = false
-vim.o.termguicolors = true
+set_option("lazyredraw", false)
+set_option("termguicolors", true)
 
 local function set_default_window_title()
     local title_info = vim.api.nvim_get_option_info2("title", {})
@@ -30,8 +62,8 @@ local function set_default_window_title()
         return
     end
 
-    vim.o.title = true
-    vim.o.titlestring = "%F"
+    set_option("title", true)
+    set_option("titlestring", "%F")
 end
 
 set_default_window_title()
@@ -56,8 +88,9 @@ local function get_clipboard(register)
     end
 end
 
--- Quit when Command+Q is pressed on macOS. `has()` answers 0 or 1, and 0 is true in Lua.
-if vim.fn.has("macunix") == 1 then
+-- Quit when Command+Q is pressed on macOS. `has()` answers 0 or 1, and 0 is true in Lua. An nvim
+-- this UI attached to is not this UI's to quit, so attach mode maps nothing.
+if not args.attached and vim.fn.has("macunix") == 1 then
     vim.keymap.set({ "n", "i", "c", "v", "o", "t", "l" }, "<D-q>", function()
         rpcnotify("neovide.exec_detach_handler")
     end)
@@ -78,18 +111,21 @@ if args.register_clipboard and not vim.g.neovide_no_custom_clipboard then
     }
     vim.g.loaded_clipboard_provider = nil
     vim.cmd.runtime("autoload/provider/clipboard.vim")
+    if attach then
+        attach.clipboard_set()
+    end
 end
 
 if args.register_right_click then
-    vim.api.nvim_create_user_command("NeovideRegisterRightClick", function()
+    create_command("NeovideRegisterRightClick", function()
         rpcnotify("neovide.register_right_click")
     end, {})
-    vim.api.nvim_create_user_command("NeovideUnregisterRightClick", function()
+    create_command("NeovideUnregisterRightClick", function()
         rpcnotify("neovide.unregister_right_click")
     end, {})
 end
 
-vim.api.nvim_create_user_command("NeovideFocus", function()
+create_command("NeovideFocus", function()
     rpcnotify("neovide.focus_window")
 end, {})
 
@@ -100,7 +136,7 @@ local function open_neovide_help()
     end
 end
 
-vim.api.nvim_create_user_command("NeovideHelp", open_neovide_help, {
+create_command("NeovideHelp", open_neovide_help, {
     desc = "Open Neovide documentation",
 })
 
@@ -199,7 +235,7 @@ if vim.fn.has("mac") == 1 then
         return screen_col, screen_row, match.entity, guifont, match.kind
     end
 
-    vim.api.nvim_create_user_command("NeovideForceClick", function()
+    create_command("NeovideForceClick", function()
         local col, row, entity, guifont, entity_kind = take_entity_under_cursor()
         rpcnotify("neovide.force_click", col, row, entity, guifont, entity_kind)
     end, {})
@@ -209,20 +245,33 @@ vim.api.nvim_exec2(
     [[
 function! WatchGlobal(variable, callback)
     call dictwatcheradd(g:, a:variable, a:callback)
+    return get(a:callback, 'name')
 endfunction
 ]],
     { output = false }
 )
+if attach then
+    attach.watch_global_defined()
+end
+
+-- `WatchGlobal` answers the callback's function name, which is what removes the watcher again.
+local function watch_global(variable, callback)
+    local name = vim.fn.WatchGlobal(variable, callback)
+    if attach then
+        attach.watched(variable, name)
+    end
+end
 
 for _, global_variable_setting in ipairs(args.global_variable_settings) do
     local callback = function()
         rpcnotify("setting_changed", global_variable_setting, vim.g["neovide_" .. global_variable_setting])
     end
-    vim.fn.WatchGlobal("neovide_" .. global_variable_setting, callback)
+    watch_global("neovide_" .. global_variable_setting, callback)
 end
 
 for _, option_setting in ipairs(args.option_settings) do
     vim.api.nvim_create_autocmd({ "OptionSet" }, {
+        group = neovide_group,
         pattern = option_setting,
         once = false,
         nested = true,
@@ -234,17 +283,25 @@ end
 
 -- Ignore initial values of lines and columns because they are set by neovim directly.
 -- See https://github.com/neovide/neovide/issues/2300
-vim.api.nvim_create_autocmd({ "VimEnter" }, {
-    once = true,
-    nested = true,
-    callback = function()
-        for _, option_setting in ipairs(args.option_settings) do
-            if option_setting ~= "lines" and option_setting ~= "columns" then
-                rpcnotify("option_changed", option_setting, vim.o[option_setting])
-            end
+local function notify_initial_options()
+    for _, option_setting in ipairs(args.option_settings) do
+        if option_setting ~= "lines" and option_setting ~= "columns" then
+            rpcnotify("option_changed", option_setting, vim.o[option_setting])
         end
-    end,
-})
+    end
+end
+
+-- An nvim that is already running (a server this UI attached to) has had its VimEnter.
+if vim.v.vim_did_enter == 1 then
+    notify_initial_options()
+else
+    vim.api.nvim_create_autocmd({ "VimEnter" }, {
+        group = neovide_group,
+        once = true,
+        nested = true,
+        callback = notify_initial_options,
+    })
+end
 
 if vim.fn.has("macunix") == 1 then
     local document_state_group = vim.api.nvim_create_augroup("NeovideDocumentState", { clear = true })
@@ -288,12 +345,13 @@ if vim.fn.has("macunix") == 1 then
         end
     end
 
-    vim.fn.WatchGlobal("neovide_proxy_icon", update_document_state)
+    watch_global("neovide_proxy_icon", update_document_state)
     update_document_state()
 end
 
 -- Create auto command for retrieving exit code from neovim on quit.
 vim.api.nvim_create_autocmd({ "VimLeavePre" }, {
+    group = neovide_group,
     pattern = "*",
     nested = true,
     callback = function()
@@ -321,12 +379,16 @@ M.private.dropfile = function(filename, tabs)
     }, {})
 end
 
-M.private.can_set_background = function()
+M.private.can_set_background = function(background)
     local info = vim.api.nvim_get_option_info2("background", {})
     -- Don't change the background if someone else has set it
     if info.was_set and info.last_set_chan ~= args.neovide_channel_id then
         return false
     else
+        -- The caller sets it next; attach mode records the value it is about to have.
+        if attach and background then
+            attach.option_set("background", background)
+        end
         return true
     end
 end
@@ -341,7 +403,7 @@ M.enable_redraw = function()
     pcall(rpcnotify, "neovide.set_redraw", true)
 end
 
-vim.api.nvim_create_user_command("NeovideConfig", function()
+create_command("NeovideConfig", function()
     if args.remote then
         if vim.fn.filereadable(args.config_path) ~= 0 then
             vim.notify(
@@ -406,6 +468,9 @@ end
 local intro_banner_state
 
 local function notify_intro_state()
+    if attach and attach.torn then
+        return
+    end
     local allowed = false
     local ok, result = pcall(should_show_intro_banner)
     if ok then

@@ -732,10 +732,13 @@ impl ParallelCommand {
                 // We could an RPC notify instead of request, but nvim-rs does currently not support it.
                 let never_force =
                     crate::bridge::NEVER_FORCE_QUIT.load(std::sync::atomic::Ordering::Relaxed);
+                // In attach mode the nvim is not this UI's to quit: the handler closes this UI's
+                // channel instead.
+                let cmdline = settings.get::<CmdLineSettings>();
                 let _ = nvim
                     .exec_lua(
                         include_str!("../../lua/exit_handler.lua"),
-                        call_args![settings.get::<CmdLineSettings>().server.is_some(), never_force],
+                        call_args![cmdline.server.is_some(), never_force, cmdline.attach_mode],
                     )
                     .await;
                 Ok(())

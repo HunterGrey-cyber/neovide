@@ -328,6 +328,14 @@ pub struct CmdLineSettings {
     /// session that starts an nvim of its own is never bounded (its config may take long).
     #[arg(skip)]
     pub server_setup_within: Option<std::time::Duration>,
+
+    /// Attach mode: `server` names an nvim this UI did not start and must leave as it found it
+    /// (`LiveHarnessOptions::server`). The session's first request records what Neovide is about
+    /// to change there (`_G.__neovide_attach`, whose `cleanup` puts it back), `ginit.vim` is not
+    /// run, nothing maps a quit key, and a quit closes this UI's channel instead of quitting nvim.
+    /// Not a command-line flag: Neovide's own `--server` window keeps upstream's behaviour.
+    #[arg(skip)]
+    pub attach_mode: bool,
 }
 
 // geometry, size and maximized are mutually exclusive
@@ -490,6 +498,7 @@ mod tests {
         );
         assert_eq!(settings.server_owner, None, "no owner check by default");
         assert_eq!(settings.server_setup_within, None, "no setup bound by default");
+        assert!(!settings.attach_mode, "a server session is Neovide's own by default");
 
         let parsed = CmdLineSettings::parse_from(["neovide", "--", "--clean"]);
         assert!(parsed.remote_clipboard);

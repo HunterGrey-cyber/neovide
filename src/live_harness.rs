@@ -48,6 +48,7 @@
 //! cost.
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::rc::Weak;
 use std::sync::Arc;
@@ -71,6 +72,7 @@ use crate::bridge::NeovimRuntime;
 use crate::bridge::OpenMode;
 use crate::bridge::ParallelCommand;
 use crate::bridge::SerialCommand;
+use crate::bridge::SessionTransition;
 use crate::bridge::send_ui;
 use crate::bridge::unregister_route_handler;
 use crate::clipboard::Clipboard;
@@ -207,6 +209,13 @@ pub struct LiveHarnessOptions {
     /// [`ATTACH_SETUP_WITHIN`] or the launch fails, and the connection it made is closed. A
     /// shutdown or a hang-up closes this client's side of the socket: nvim drops the UI and keeps
     /// running, and the shutdown returns once the channel has ended.
+    ///
+    /// The nvim is not this harness's to change for good or to end: the session's first request
+    /// records what Neovide is about to put in (`_G.__neovide_attach`, whose `cleanup(chan)` takes
+    /// it out again; the host calls it before it hangs up), `ginit.vim` is not run, no quit key is
+    /// mapped, and a quit nvim asks of Neovide closes this UI's channel. A `:connect` or `:restart`
+    /// typed in the nvim is not followed: the session ends and [`LiveHarness::take_event`] says
+    /// why ([`LiveEvent::SessionLeft`]).
     pub server: Option<String>,
     /// Whether a session on a server puts Neovide's own clipboard provider into nvim's
     /// `g:clipboard` (Neovide's default, `true`). A host that provides the clipboard itself, or
@@ -284,7 +293,58 @@ fn session_settings(options: &SessionOptions) -> CmdLineSettings {
     cmdline_settings.remote_clipboard = options.remote_clipboard;
     cmdline_settings.server_owner = own_uid();
     cmdline_settings.server_setup_within = Some(ATTACH_SETUP_WITHIN);
+    cmdline_settings.attach_mode = attach;
     cmdline_settings
+}
+
+/// Why an attached session ended on nvim's own initiative ([`LiveHarnessOptions::server`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Left {
+    /// `:connect {addr}` typed in the nvim: it moved this UI to another server and closed this
+    /// UI's channel. The harness does not follow; the nvim keeps running (unless `:connect!` and
+    /// no other UI).
+    Connect,
+    /// `:restart` typed in the nvim: it quit as `:qa` does and started a new server, which listens
+    /// at `addr` when nvim named one, with no UI attached. The harness does not follow.
+    Restart { addr: Option<String> },
+}
+
+/// Something a harness reports that is not a frame, read with [`LiveHarness::take_event`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveEvent {
+    /// The attached session ended because of a `:connect` or a `:restart`, reported once, after
+    /// [`LiveHarness::has_neovim_exited`] turned true.
+    SessionLeft(Left),
+}
+
+/// The `:connect` or `:restart` an attached nvim announced. nvim announces a restart before it
+/// tries to quit, and an unsaved buffer can refuse that quit, so an announcement only counts once
+/// the session has ended; a restart nvim was seen to refuse is dropped, as Neovide's own window
+/// does. The newest announcement replaces an older one.
+#[derive(Default)]
+struct SessionLeaving {
+    pending: Option<(u64, Left)>,
+}
+
+impl SessionLeaving {
+    fn announced(&mut self, request_id: u64, transition: SessionTransition) {
+        let left = match transition {
+            SessionTransition::Restart(details) => {
+                Left::Restart { addr: Some(details.listen_addr).filter(|addr| !addr.is_empty()) }
+            }
+            SessionTransition::Connect { .. } => Left::Connect,
+        };
+        self.pending = Some((request_id, left));
+    }
+
+    fn aborted(&mut self, request_id: u64) {
+        if matches!(&self.pending, Some((id, Left::Restart { .. })) if *id == request_id) {
+            self.pending = None;
+        }
+    }
+
+    /// What the session's end means, once.
+    fn ended(&mut self) -> Option<Left> { self.pending.take().map(|(_, left)| left) }
 }
 
 /// One harness's per-route state: the whole "turn an arriving `EventPayload` into renderer state"
@@ -305,6 +365,11 @@ struct RouteEventHandler {
     /// A batch changed the font (`guifont`, `linespace`, ...): the next frame re-records every line,
     /// as Neovide's own window does after `DrawCommandResult::font_changed`.
     font_changed_pending: bool,
+    /// The session is attached to a server ([`LiveHarnessOptions::server`]), whose transitions
+    /// end it and are reported rather than ignored.
+    attach_mode: bool,
+    leaving: SessionLeaving,
+    events: VecDeque<LiveEvent>,
 }
 
 impl RouteEventHandler {
@@ -318,7 +383,18 @@ impl RouteEventHandler {
                 self.font_changed_pending |= result.font_changed;
                 self.redraw_batches_seen += 1;
             }
-            UserEvent::NeovimExited => self.neovim_exited = true,
+            UserEvent::NeovimExited => {
+                self.neovim_exited = true;
+                if let Some(left) = self.leaving.ended() {
+                    self.events.push_back(LiveEvent::SessionLeft(left));
+                }
+            }
+            // Neovide's own window replaces the session here; an attached one never follows (the
+            // server it would reach is not one the host chose), it reports the end instead.
+            UserEvent::NeovimTransition { request_id, transition } if self.attach_mode => {
+                self.leaving.announced(request_id, transition);
+            }
+            UserEvent::NeovimRestartAborted { request_id } => self.leaving.aborted(request_id),
             UserEvent::NeovimLaunchError { message } => {
                 // Confirmed (by reading every emitter of this variant) to not currently be
                 // reachable via this harness's own construction path: the only place in the
@@ -650,6 +726,9 @@ impl LiveHarness {
             redraw_batches_seen: 0,
             neovim_exited: false,
             font_changed_pending: false,
+            attach_mode: attach_to.is_some(),
+            leaving: SessionLeaving::default(),
+            events: VecDeque::new(),
         }));
         shared.register(route_id, &state);
 
@@ -1128,6 +1207,11 @@ impl LiveHarness {
     /// [`shutdown`](Self::shutdown) observed it.
     pub fn has_neovim_exited(&self) -> bool { self.state.borrow().neovim_exited }
 
+    /// The next [`LiveEvent`] this harness has to report, oldest first, or `None`. Events arrive
+    /// with the pumps ([`render_frame`](Self::render_frame), [`pump`](Self::pump)); each is
+    /// returned once.
+    pub fn take_event(&self) -> Option<LiveEvent> { self.state.borrow_mut().events.pop_front() }
+
     /// Closes nvim's stdin (neovibe, 2026-09-27): nvim exits on EOF, keeping the swap files of its
     /// modified buffers. Never `:qa!`. An nvim that does not exit on EOF -- a `:confirm` dialog is
     /// up, or it is busy in an external command -- is the host's to end: this harness does not know
@@ -1263,6 +1347,7 @@ mod tests {
         // `:connect`) is held to the same owner and bound as an attach.
         assert_eq!(settings.server_owner, own_uid());
         assert_eq!(settings.server_setup_within, Some(ATTACH_SETUP_WITHIN));
+        assert!(!settings.attach_mode, "an nvim of the harness's own is not in attach mode");
     }
 
     /// Attach mode reaches the server it was given and nothing else: the arguments and the
@@ -1288,6 +1373,53 @@ mod tests {
         assert!(!settings.remote_clipboard);
         assert!(!settings.startup_message_capture);
         assert_eq!(settings.minimum_nvim_version, Some((0, 12, 0)));
+        assert!(settings.attach_mode, "a given server is attached to in attach mode");
+    }
+
+    fn restart(addr: &str) -> SessionTransition {
+        SessionTransition::Restart(crate::bridge::RestartDetails {
+            listen_addr: addr.to_owned(),
+            channel_config: None,
+        })
+    }
+
+    fn connect(addr: &str) -> SessionTransition {
+        SessionTransition::Connect { address: addr.to_owned(), previous_address: None }
+    }
+
+    /// nvim announces `:restart` before it tries to quit, and an unsaved buffer can refuse that
+    /// quit; `:connect` closes the channel right after its event. So a transition is reported only
+    /// when the session has ended, a refused restart is dropped, and nothing is reported for an
+    /// end no transition announced.
+    #[test]
+    fn a_transition_is_reported_at_the_sessions_end_and_dropped_on_an_abort() {
+        let mut left = SessionLeaving::default();
+        assert_eq!(left.ended(), None, "an end with nothing announced");
+
+        left.announced(1, restart("/run/a.sock"));
+        left.aborted(1);
+        assert_eq!(left.ended(), None, "a refused restart was reported");
+
+        left.announced(2, restart("/run/a.sock"));
+        left.aborted(1);
+        assert_eq!(
+            left.ended(),
+            Some(Left::Restart { addr: Some("/run/a.sock".to_owned()) }),
+            "an abort of an earlier restart dropped a later one"
+        );
+        assert_eq!(left.ended(), None, "an end was reported twice");
+
+        left.announced(3, restart(""));
+        assert_eq!(
+            left.ended(),
+            Some(Left::Restart { addr: None }),
+            "an empty address is no address"
+        );
+
+        left.announced(4, restart("/run/a.sock"));
+        left.announced(5, connect("/run/b.sock"));
+        left.aborted(5);
+        assert_eq!(left.ended(), Some(Left::Connect), "a connect is not a restart to abort");
     }
 
     #[test]

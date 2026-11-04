@@ -460,7 +460,7 @@ pub async fn set_background_if_allowed(background: &str, neovim: &Neovim<NeovimW
     // Unfortunately neovim does not set the last_set_chan for options when they are set through
     // exec_lua. The last_set_sid is also generic, so we are forced to do two calls.
     if let Ok(can_set) = neovim
-        .exec_lua("return neovide.private.can_set_background()", vec![background.into()])
+        .exec_lua("return neovide.private.can_set_background(...)", vec![background.into()])
         .await
         && can_set.as_bool().unwrap()
     {
