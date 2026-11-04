@@ -568,7 +568,7 @@ impl LiveHarness {
                 cwd.as_deref(),
                 OpenMode::None,
             )
-            .context("NeovimRuntime::launch failed — is `nvim` (>= 0.10) on $PATH?")?;
+            .context("NeovimRuntime::launch failed — is `nvim` on $PATH and at least `minimum_nvim_version` (else 0.12)?")?;
 
         let mut renderer = Renderer::new(os_scale_factor, config, settings.clone());
         renderer.clear_only_content_region = true;

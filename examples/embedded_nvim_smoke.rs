@@ -30,7 +30,7 @@
 //!    real orphaned `nvim --embed` process (confirmed via `ps`, reparented to init) was the
 //!    concrete, reproduced result of this example's first run before this override was added.
 //!
-//! Requires a real `nvim` (>= 0.10, this was validated against 0.12.5) on `$PATH`. Run with:
+//! Requires a real `nvim` (>= 0.12, Neovide's own floor; validated against 0.12.5) on `$PATH`. Run with:
 //!
 //!     cargo run --example embedded_nvim_smoke
 use std::sync::Arc;
@@ -223,7 +223,7 @@ fn main() {
             None,           // cwd: inherit the current process's cwd
             OpenMode::None, // "launch a blank embedded instance" — see bridge::command::OpenMode
         )
-        .expect("NeovimRuntime::launch failed — is `nvim` (>= 0.10) on $PATH?");
+        .expect("NeovimRuntime::launch failed — is `nvim` (>= 0.12) on $PATH?");
 
     // The bare `Renderer` this harness drives directly — no `WinitWindowWrapper`/`RouteWindow`/
     // real winit `Window` anywhere. `os_scale_factor` of 1.0 mirrors `DemoHarness::new`'s default.

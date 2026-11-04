@@ -21,7 +21,7 @@
 //!    phase verified it: run this example, then check `pgrep`/`ps` from outside the process for
 //!    any lingering `nvim` afterward.
 //!
-//! Requires a real `nvim` (>= 0.10, this was validated against 0.12.5) on `$PATH`. Run with:
+//! Requires a real `nvim` (>= 0.12, Neovide's own floor; validated against 0.12.5) on `$PATH`. Run with:
 //!
 //!     cargo run --example live_harness_offscreen
 use std::time::Duration;
@@ -81,7 +81,7 @@ fn main() {
         extra_nvim_args: vec!["--clean".to_string()],
         ..Default::default()
     })
-    .expect("LiveHarness::with_options failed — is `nvim` (>= 0.10) on $PATH?");
+    .expect("LiveHarness::with_options failed — is `nvim` (>= 0.12) on $PATH?");
 
     // --- 1. Wait for nvim's real initial redraw traffic (ui_attach's first grid_resize/grid_line
     // batch + Flush) to reach `is_ready()`. ---
