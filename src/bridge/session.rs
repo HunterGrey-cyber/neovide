@@ -227,11 +227,23 @@ impl NeovimSession {
         handler: impl Handler<Writer = NeovimWriter>,
         channel_config: Option<&[(Value, Value)]>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_owner(instance, handler, channel_config, None).await
+    }
+
+    /// [`NeovimSession::new`], with a server's socket required to be held by `owner` (a uid)
+    /// before anything is sent on it; `None` checks nothing. An embedding sets it to its own
+    /// euid (`CmdLineSettings::server_owner`).
+    pub async fn new_with_owner(
+        instance: NeovimInstance,
+        handler: impl Handler<Writer = NeovimWriter>,
+        channel_config: Option<&[(Value, Value)]>,
+        owner: Option<u32>,
+    ) -> anyhow::Result<Self> {
         // This needs to be done before the process is spawned, since the file descriptors are
         // inherited on unix-like systems
         #[cfg(not(target_os = "windows"))]
         let stdin_fd = instance.forward_stdin();
-        let (reader, writer, stderr_reader, neovim_process) = instance.connect().await?;
+        let (reader, writer, stderr_reader, neovim_process) = instance.connect(owner).await?;
         let hang_up = HangUp::new(writer);
         let writer = hang_up.writer();
         // Drain stderr from the embedded child until the pipe closes. Only the
@@ -331,10 +343,11 @@ pub enum NeovimInstance {
 impl NeovimInstance {
     async fn connect(
         self,
+        owner: Option<u32>,
     ) -> Result<(BoxedReader, BoxedWriter, Option<BoxedReader>, Option<Child>)> {
         match self {
             NeovimInstance::Embedded(cmd) => Self::spawn_process(cmd).await,
-            NeovimInstance::Server { address } => Self::connect_to_server(address)
+            NeovimInstance::Server { address } => Self::connect_to_server(address, owner)
                 .await
                 .map(|(reader, writer)| (reader, writer, None, None)),
         }
@@ -399,15 +412,49 @@ impl NeovimInstance {
         Ok((reader, writer, Some(stderr_reader), Some(child)))
     }
 
-    async fn connect_to_server(address: String) -> Result<(BoxedReader, BoxedWriter)> {
+    /// Connects to a listening server. With `owner` set, the socket must be held by that uid,
+    /// which the kernel reports for the connected socket (`SO_PEERCRED`), and it is checked
+    /// before anything is written: a path that was checked earlier cannot have been swapped for
+    /// another user's socket in between. A TCP address, or a named pipe, has no owner to read and
+    /// is refused without connecting.
+    async fn connect_to_server(
+        address: String,
+        owner: Option<u32>,
+    ) -> Result<(BoxedReader, BoxedWriter)> {
         if is_tcp_address(&address) {
+            if owner.is_some() {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("refusing {address}: a TCP address has no owner to check"),
+                ));
+            }
             Ok(Self::split(TcpStream::connect(address).await?))
         } else {
             #[cfg(unix)]
-            return Ok(Self::split(tokio::net::UnixStream::connect(address).await?));
+            {
+                let stream = tokio::net::UnixStream::connect(&address).await?;
+                if let Some(owner) = owner {
+                    let holder = stream.peer_cred()?.uid();
+                    if holder != owner {
+                        return Err(Error::new(
+                            ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing {address}: its socket is held by uid {holder}, not by uid {owner}"
+                            ),
+                        ));
+                    }
+                }
+                Ok(Self::split(stream))
+            }
 
             #[cfg(windows)]
             {
+                if owner.is_some() {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("refusing {address}: a named pipe's owner is not checked here"),
+                    ));
+                }
                 let address = normalize_windows_pipe_address(address);
                 Ok(Self::split(
                     tokio::net::windows::named_pipe::ClientOptions::new().open(address)?,
@@ -665,7 +712,7 @@ mod tests {
             .join(format!("neovide-no-server-{}", std::process::id()))
             .to_string_lossy()
             .into_owned();
-        let result = NeovimInstance::Server { address }.connect().await;
+        let result = NeovimInstance::Server { address }.connect(None).await;
         assert!(result.is_err());
     }
 
@@ -692,6 +739,76 @@ mod tests {
 
         let line = tokio::time::timeout(Duration::from_secs(2), receiver).await.unwrap().unwrap();
         assert_eq!(line, "server still alive");
+    }
+
+    /// A listening socket of this process's own in a fresh directory, and the bytes its one
+    /// accepted connection received before the client closed it.
+    #[cfg(unix)]
+    async fn listener(case: &str) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::AsyncReadExt;
+        let dir = std::env::temp_dir().join(format!("neovide-owner-{}-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut bytes)).await;
+            bytes
+        });
+        (path.to_string_lossy().into_owned(), received)
+    }
+
+    /// The owner is read from the connected socket before anything is written on it: a socket held
+    /// by another uid is closed with nothing sent. The other uid is a stand-in, this process's
+    /// euid plus one, since a test cannot hold a socket as another user.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_held_by_another_uid_is_refused_before_any_request() {
+        let (address, received) = listener("other").await;
+        let other = rustix::process::geteuid().as_raw() + 1;
+        let result = NeovimInstance::connect_to_server(address, Some(other)).await;
+        let error = result.err().expect("a socket of another uid must be refused");
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!("uid {other}")),
+            "the refusal names the uid it wanted: {text}"
+        );
+        assert!(
+            text.contains(&format!("uid {}", rustix::process::geteuid().as_raw())),
+            "the refusal names the uid that holds the socket: {text}"
+        );
+        let bytes = tokio::time::timeout(Duration::from_secs(5), received).await.unwrap().unwrap();
+        assert!(bytes.is_empty(), "nothing may be sent to a socket of another uid: {bytes:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_held_by_this_uid_is_reached() {
+        use tokio::io::AsyncWriteExt;
+        let (address, received) = listener("own").await;
+        let own = rustix::process::geteuid().as_raw();
+        let (_reader, mut writer) = NeovimInstance::connect_to_server(address, Some(own))
+            .await
+            .expect("a socket of this uid is reached");
+        writer.write_all(b"ping").await.unwrap();
+        writer.shutdown().await.unwrap();
+        let bytes = tokio::time::timeout(Duration::from_secs(5), received).await.unwrap().unwrap();
+        assert_eq!(bytes, b"ping");
+    }
+
+    /// A TCP peer has no uid the kernel can report, so a required owner refuses it without
+    /// connecting at all.
+    #[tokio::test]
+    async fn a_tcp_server_is_refused_while_an_owner_is_required() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let result = NeovimInstance::connect_to_server(address, Some(0)).await;
+        assert!(result.is_err(), "a TCP address cannot be checked and is refused");
+        let accepted = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(accepted.is_err(), "the refused address was connected to");
     }
 
     #[test]

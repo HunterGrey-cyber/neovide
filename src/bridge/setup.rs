@@ -10,6 +10,7 @@ use super::api_info::parse_api_info;
 use super::nvim_dict;
 use super::nvim_exec_output;
 use crate::bridge::NeovimWriter;
+use crate::cmd_line::CmdLineSettings;
 use crate::settings::SettingLocation;
 use crate::settings::Settings;
 use crate::settings::config::config_path;
@@ -26,6 +27,11 @@ pub async fn get_api_information(nvim: &Neovim<NeovimWriter>) -> Result<ApiInfor
     let version_str = version.lines().next().unwrap_or_default();
     parse_api_info(&api_info, version_str).context("Failed to parse Neovim api information")
 }
+
+/// Neovide's own clipboard provider goes into nvim for a session on a server (where nvim's own
+/// may not reach this machine's clipboard), unless the settings keep nvim's own
+/// (`CmdLineSettings::remote_clipboard`).
+fn registers_clipboard(remote: bool, remote_clipboard: bool) -> bool { remote && remote_clipboard }
 
 pub async fn setup_neovide_specific_state(
     nvim: &Neovim<NeovimWriter>,
@@ -57,7 +63,8 @@ pub async fn setup_neovide_specific_state(
     .await
     .context("Error setting client info")?;
 
-    let register_clipboard = remote;
+    let register_clipboard =
+        registers_clipboard(remote, settings.get::<CmdLineSettings>().remote_clipboard);
     let register_right_click = cfg!(target_os = "windows");
 
     let setting_locations = settings.setting_locations();
@@ -93,4 +100,19 @@ pub async fn setup_neovide_specific_state(
     .context("Error when running Neovide init.lua")?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::registers_clipboard;
+
+    /// Neovide's own clipboard goes into nvim only for a session on a server, and only while the
+    /// settings ask for it: a host whose attached nvim keeps its own provider turns it off.
+    #[test]
+    fn the_clipboard_is_registered_only_for_a_server_session_that_wants_it() {
+        assert!(registers_clipboard(true, true));
+        assert!(!registers_clipboard(true, false));
+        assert!(!registers_clipboard(false, true));
+        assert!(!registers_clipboard(false, false));
+    }
 }

@@ -304,6 +304,30 @@ pub struct CmdLineSettings {
     /// `startup_message_capture` says.
     #[arg(skip)]
     pub minimum_nvim_version: Option<(u64, u64, u64)>,
+
+    /// Whether a session on a server (`--server`, or the server a `:connect` or `:restart` hands
+    /// over) puts Neovide's own clipboard provider into nvim, as Neovide does by default. Not a
+    /// command-line flag: an embedding host that provides the clipboard itself, or that attaches
+    /// to an nvim whose own provider must stay as it is, turns it off for every session it makes
+    /// (see `LiveHarnessOptions::remote_clipboard`).
+    #[arg(skip = true)]
+    pub remote_clipboard: bool,
+
+    /// The uid a server's socket must be held by before any request is sent on it, read from the
+    /// kernel for the connected socket (`SO_PEERCRED`); `None` checks nothing, as Neovide does.
+    /// Not a command-line flag: an embedding host sets its own euid, so a socket path it checked
+    /// cannot have been swapped for another user's before the connection is made. A TCP address
+    /// has no owner to read and is refused while this is set.
+    #[arg(skip)]
+    pub server_owner: Option<u32>,
+
+    /// The longest a session on a server may take to be set up (connected, handshaken,
+    /// configured and attached); `None` waits as long as it takes, as Neovide does. Not a
+    /// command-line flag: an embedding host that sets up on its UI thread bounds it, so an nvim
+    /// that is busy or waiting for a key fails the launch instead of holding that thread. A
+    /// session that starts an nvim of its own is never bounded (its config may take long).
+    #[arg(skip)]
+    pub server_setup_within: Option<std::time::Duration>,
 }
 
 // geometry, size and maximized are mutually exclusive
@@ -455,6 +479,23 @@ mod tests {
     use scoped_env::ScopedEnv;
 
     use super::*;
+
+    /// The embedding-only settings change nothing for Neovide's own window unless a host sets them.
+    #[test]
+    fn the_embedding_settings_default_to_neovides_own_behaviour() {
+        let settings = CmdLineSettings::default();
+        assert!(
+            settings.remote_clipboard,
+            "a server session registers Neovide's clipboard by default"
+        );
+        assert_eq!(settings.server_owner, None, "no owner check by default");
+        assert_eq!(settings.server_setup_within, None, "no setup bound by default");
+
+        let parsed = CmdLineSettings::parse_from(["neovide", "--", "--clean"]);
+        assert!(parsed.remote_clipboard);
+        assert_eq!(parsed.server_owner, None);
+        assert_eq!(parsed.server_setup_within, None);
+    }
 
     #[test]
     fn test_neovim_passthrough() {

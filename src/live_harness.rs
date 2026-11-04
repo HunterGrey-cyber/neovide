@@ -109,6 +109,12 @@ const NON_BLOCKING: Duration = Duration::ZERO;
 /// doc for what "giving up" means in practice.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
+/// The longest a session on a server may take to be set up (connected, handshaken, configured and
+/// attached), [`LiveHarnessOptions::server`]'s or any later one's. `with_options` runs on the
+/// host's UI thread and holds it that long at most, so an nvim that is busy or waiting for a key
+/// fails the launch instead.
+pub const ATTACH_SETUP_WITHIN: Duration = Duration::from_secs(4);
+
 /// Configuration for [`LiveHarness::with_options`]. [`LiveHarness::new`] is shorthand for
 /// `LiveHarness::with_options(LiveHarnessOptions { os_scale_factor, ..Default::default() })`.
 pub struct LiveHarnessOptions {
@@ -190,6 +196,23 @@ pub struct LiveHarnessOptions {
     /// nvim gets everything that does not need 0.12, and the startup-message capture stays off
     /// below 0.12. Forwarded to [`crate::cmd_line::CmdLineSettings::minimum_nvim_version`].
     pub minimum_nvim_version: Option<(u64, u64, u64)>,
+    /// An nvim that is already running to attach to, by its `--listen` address, instead of
+    /// starting one (attach mode). `None` by default: the harness starts its own `nvim --embed`,
+    /// whatever `NEOVIDE_SERVER` the host process has.
+    ///
+    /// In attach mode the harness starts no process, so `cwd`, `extra_nvim_args` and `child_env`
+    /// are ignored. The server's socket must be held by this process's euid, which the kernel
+    /// reports for the connected socket and which is checked before any request is sent; a TCP
+    /// address has no owner to check and is refused. The session's setup must finish within
+    /// [`ATTACH_SETUP_WITHIN`] or the launch fails, and the connection it made is closed. A
+    /// shutdown or a hang-up closes this client's side of the socket: nvim drops the UI and keeps
+    /// running, and the shutdown returns once the channel has ended.
+    pub server: Option<String>,
+    /// Whether a session on a server puts Neovide's own clipboard provider into nvim's
+    /// `g:clipboard` (Neovide's default, `true`). A host that provides the clipboard itself, or
+    /// that attaches to an nvim whose own provider must stay, sets `false`. It holds for every
+    /// session the harness makes, not only the first.
+    pub remote_clipboard: bool,
 }
 
 impl Default for LiveHarnessOptions {
@@ -202,8 +225,66 @@ impl Default for LiveHarnessOptions {
             child_env: Vec::new(),
             startup_message_capture: true,
             minimum_nvim_version: None,
+            server: None,
+            remote_clipboard: true,
         }
     }
+}
+
+/// What [`session_settings`] needs from [`LiveHarnessOptions`].
+struct SessionOptions {
+    server: Option<String>,
+    extra_nvim_args: Vec<String>,
+    child_env: Vec<(String, String)>,
+    startup_message_capture: bool,
+    minimum_nvim_version: Option<(u64, u64, u64)>,
+    remote_clipboard: bool,
+}
+
+/// This process's effective uid, the owner a server's socket must have.
+fn own_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(rustix::process::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The `CmdLineSettings` of one harness's sessions. Attach mode starts no process, so the nvim
+/// arguments and the child environment are dropped. Every session the harness makes on a server
+/// (the attach, and any a transition reaches) is held to this process's own uid and to
+/// [`ATTACH_SETUP_WITHIN`], and `remote_clipboard` holds for each of them.
+fn session_settings(options: &SessionOptions) -> CmdLineSettings {
+    let attach = options.server.is_some();
+    // Mirrors the two established patterns already in this codebase rather than inventing a
+    // third: `CmdLineSettings::default()` (== `Self::parse_from(iter::empty::<String>())`, used
+    // identically by `DemoHarness::new`) when there is nothing to pass through, or the same
+    // `argv0, "--", ...` passthrough shape `examples/embedded_nvim_smoke.rs` used when there is.
+    // Deliberately does *not* pass `--no-startup-message-capture`: a host that wants it off says
+    // so through `LiveHarnessOptions::startup_message_capture` (assigned below).
+    let mut cmdline_settings = if attach || options.extra_nvim_args.is_empty() {
+        CmdLineSettings::default()
+    } else {
+        let mut argv = vec!["neovide".to_string(), "--".to_string()];
+        argv.extend(options.extra_nvim_args.iter().cloned());
+        CmdLineSettings::parse_from(argv)
+    };
+    // The settings below have no argv spelling (`#[arg(skip)]`), or one this harness does not
+    // synthesise, so they are assigned here. This `Settings` instance belongs to this one
+    // `LiveHarness`, so nothing here can reach another harness, the host process, or any other
+    // subprocess the host spawns. `server` is assigned even when `None`, so a `NEOVIDE_SERVER` in
+    // the host's environment never turns a harness into an attach.
+    cmdline_settings.server = options.server.clone();
+    cmdline_settings.child_env = if attach { Vec::new() } else { options.child_env.clone() };
+    cmdline_settings.startup_message_capture = options.startup_message_capture;
+    cmdline_settings.minimum_nvim_version = options.minimum_nvim_version;
+    cmdline_settings.remote_clipboard = options.remote_clipboard;
+    cmdline_settings.server_owner = own_uid();
+    cmdline_settings.server_setup_within = Some(ATTACH_SETUP_WITHIN);
+    cmdline_settings
 }
 
 /// One harness's per-route state: the whole "turn an arriving `EventPayload` into renderer state"
@@ -490,6 +571,9 @@ impl LiveHarness {
     /// its shutdown's `Quit` ran `:qa!` rather than a `:confirm qa` nothing here answers; the
     /// shutdown sends no `Quit` any more (see [`LiveHarness::shutdown`]), and
     /// [`bridge::NEVER_FORCE_QUIT`], set here, makes any other `Quit` confirm.
+    ///
+    /// With [`LiveHarnessOptions::server`] set it starts no nvim and attaches to that one instead
+    /// (attach mode; that field's doc has what changes).
     pub fn with_options(options: LiveHarnessOptions) -> Result<Self> {
         let LiveHarnessOptions {
             os_scale_factor,
@@ -499,7 +583,12 @@ impl LiveHarness {
             child_env,
             startup_message_capture,
             minimum_nvim_version,
+            server,
+            remote_clipboard,
         } = options;
+        // Attach mode starts no process, so it has no working directory to give one.
+        let cwd = if server.is_some() { None } else { cwd };
+        let attach_to = server.clone();
 
         let shared = SharedEventLoop::get();
         let proxy = shared.event_loop.borrow().create_proxy();
@@ -513,36 +602,14 @@ impl LiveHarness {
         settings.set(&WindowSettings { confirm_quit: true, ..Default::default() });
         crate::bridge::NEVER_FORCE_QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
 
-        // Mirrors the two established patterns already in this codebase rather than inventing a
-        // third: `CmdLineSettings::default()` (== `Self::parse_from(iter::empty::<String>())`,
-        // used identically by `DemoHarness::new`) when there is nothing to pass through, or the
-        // same `argv0, "--", ...` passthrough shape `examples/embedded_nvim_smoke.rs` used when
-        // there is. Deliberately does *not* pass `--no-startup-message-capture`: the capture is on
-        // by default here as it is for the real binary, and a host that wants it off says so
-        // through `LiveHarnessOptions::startup_message_capture` (assigned below) rather than by
-        // this module deciding for every host — see this module's own doc on
-        // `flush_startup_messages_if_ready` and that field's own doc.
-        let mut cmdline_settings = if extra_nvim_args.is_empty() {
-            CmdLineSettings::default()
-        } else {
-            let mut argv = vec!["neovide".to_string(), "--".to_string()];
-            argv.extend(extra_nvim_args);
-            CmdLineSettings::parse_from(argv)
-        };
-        // `child_env` has no argv spelling by design (`#[arg(skip)]`), so it is assigned here
-        // rather than folded into the passthrough above. This `Settings` instance belongs to this
-        // one `LiveHarness`, so the injection can never reach another harness, the host process,
-        // or any other subprocess the host spawns.
-        cmdline_settings.child_env = child_env;
-        // Same reasoning, one layer up: `--no-startup-message-capture` *does* have an argv
-        // spelling, but folding it into the passthrough above would mean synthesizing a flag
-        // string for a boolean the caller already handed us, and would only work on the branch
-        // that has extra nvim args to pass. Assigned directly instead, against the same
-        // per-`LiveHarness` `Settings` instance `child_env` uses, so a host opting out here can
-        // never affect another harness or the host process. `true` (the `LiveHarnessOptions`
-        // default) leaves this exactly as `CmdLineSettings::default()` already had it.
-        cmdline_settings.startup_message_capture = startup_message_capture;
-        cmdline_settings.minimum_nvim_version = minimum_nvim_version;
+        let cmdline_settings = session_settings(&SessionOptions {
+            server,
+            extra_nvim_args,
+            child_env,
+            startup_message_capture,
+            minimum_nvim_version,
+            remote_clipboard,
+        });
         settings.set(&cmdline_settings);
 
         // Needs the `EventLoop` for the Wayland/X11 display handle even though no window exists —
@@ -568,7 +635,10 @@ impl LiveHarness {
                 cwd.as_deref(),
                 OpenMode::None,
             )
-            .context("NeovimRuntime::launch failed — is `nvim` on $PATH and at least `minimum_nvim_version` (else 0.12)?")?;
+            .with_context(|| match &attach_to {
+                Some(address) => format!("could not attach to the nvim at {address}"),
+                None => "NeovimRuntime::launch failed — is `nvim` on $PATH and at least `minimum_nvim_version` (else 0.12)?".to_owned(),
+            })?;
 
         let mut renderer = Renderer::new(os_scale_factor, config, settings.clone());
         renderer.clear_only_content_region = true;
@@ -1065,6 +1135,15 @@ impl LiveHarness {
     /// fails with `BrokenPipe`.
     pub fn hang_up(&mut self) { self.runtime.hang_up_neovim(); }
 
+    /// A clone of this session's hang-up, which a host's worker thread may keep and call: it
+    /// closes the connection as [`hang_up`](Self::hang_up) does, and the harness then sees the
+    /// session end on its next pump. For an attached nvim that is how the UI leaves without the
+    /// harness's thread: the server sees EOF on this client's channel and keeps running. `None`
+    /// only before a session was launched, which a constructed harness never is.
+    pub fn hang_up_handle(&self) -> Option<crate::bridge::session::HangUp> {
+        self.runtime.hang_up_handle()
+    }
+
     /// Shuts down the real nvim connection: closes nvim's stdin ([`hang_up`](Self::hang_up); never
     /// `:qa!`, neovibe 2026-09-27 -- until then this sent `ParallelCommand::Quit` with
     /// `confirm_quit` forced off, which discarded unsaved buffers and deleted their swap files),
@@ -1074,6 +1153,9 @@ impl LiveHarness {
     /// <https://github.com/neovide/neovide/issues/3311>), then tears down the tokio runtime
     /// backing the connection (`NeovimRuntime::shutdown_timeout`) regardless of whether that wait
     /// succeeded.
+    ///
+    /// For an attached nvim ([`LiveHarnessOptions::server`]) the end it waits for is the channel's
+    /// EOF: nvim drops this UI when it reads the closed side and keeps running.
     ///
     /// Returns `true` if `NeovimExited` was actually observed before the 5s wait elapsed; `false`
     /// otherwise. **Callers should check this**: nothing here kills a child that did not exit on
@@ -1157,6 +1239,57 @@ mod tests {
     /// `CmdLineSettings::default()` is where `with_options` starts from before assigning the
     /// field, so the two defaults agreeing is what makes "`true` leaves everything exactly as it
     /// was" true rather than merely intended.
+    /// With no server the harness starts its own nvim, whatever `NEOVIDE_SERVER` the host process
+    /// has; the clipboard default is Neovide's own.
+    #[test]
+    fn the_default_options_start_an_nvim_of_the_harness_own() {
+        let options = LiveHarnessOptions::default();
+        assert_eq!(options.server, None);
+        assert!(options.remote_clipboard);
+
+        let settings = session_settings(&SessionOptions {
+            server: None,
+            extra_nvim_args: vec!["--clean".to_owned()],
+            child_env: vec![("A".to_owned(), "1".to_owned())],
+            startup_message_capture: true,
+            minimum_nvim_version: Some((0, 11, 0)),
+            remote_clipboard: true,
+        });
+        assert_eq!(settings.server, None);
+        assert_eq!(settings.neovim_args, vec!["--clean".to_owned()]);
+        assert_eq!(settings.child_env, vec![("A".to_owned(), "1".to_owned())]);
+        assert_eq!(settings.minimum_nvim_version, Some((0, 11, 0)));
+        // Any server a harness's session reaches later (nvim hands one over on `:restart` and
+        // `:connect`) is held to the same owner and bound as an attach.
+        assert_eq!(settings.server_owner, own_uid());
+        assert_eq!(settings.server_setup_within, Some(ATTACH_SETUP_WITHIN));
+    }
+
+    /// Attach mode reaches the server it was given and nothing else: the arguments and the
+    /// environment for an nvim of the harness's own are dropped, the server's socket must be held
+    /// by this process's euid, the setup is bounded, and the clipboard setting holds for every
+    /// session the harness makes.
+    #[test]
+    fn attach_mode_reaches_only_the_given_server() {
+        let settings = session_settings(&SessionOptions {
+            server: Some("/run/user/1000/nvim.sock".to_owned()),
+            extra_nvim_args: vec!["--clean".to_owned()],
+            child_env: vec![("A".to_owned(), "1".to_owned())],
+            startup_message_capture: false,
+            minimum_nvim_version: Some((0, 12, 0)),
+            remote_clipboard: false,
+        });
+        assert_eq!(settings.server.as_deref(), Some("/run/user/1000/nvim.sock"));
+        assert!(settings.neovim_args.is_empty(), "nvim arguments are ignored in attach mode");
+        assert!(settings.child_env.is_empty(), "the child environment is ignored in attach mode");
+        assert_eq!(settings.server_owner, own_uid());
+        assert_eq!(settings.server_setup_within, Some(ATTACH_SETUP_WITHIN));
+        assert_eq!(ATTACH_SETUP_WITHIN, Duration::from_secs(4));
+        assert!(!settings.remote_clipboard);
+        assert!(!settings.startup_message_capture);
+        assert_eq!(settings.minimum_nvim_version, Some((0, 12, 0)));
+    }
+
     #[test]
     fn the_default_matches_cmdline_settings_own_default() {
         assert_eq!(

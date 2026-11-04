@@ -232,6 +232,65 @@ pub async fn show_startup_message(
     Ok(())
 }
 
+/// How long setting up a session on `target` may take: the settings' bound
+/// (`CmdLineSettings::server_setup_within`) for a session on a server, a startup with `--server`
+/// or any transition, and none for a session that starts an nvim of its own, whose config may take
+/// as long as it takes.
+fn setup_bound(settings: &Settings, target: SessionTarget<'_>) -> Option<Duration> {
+    let cmdline_settings = settings.get::<CmdLineSettings>();
+    let on_server = match target {
+        SessionTarget::Startup => cmdline_settings.server.is_some(),
+        SessionTarget::Transition(_) => true,
+        SessionTarget::FreshEmbedded => false,
+    };
+    cmdline_settings.server_setup_within.filter(|_| on_server)
+}
+
+/// Sets a session up within its bound ([`setup_bound`]). A setup that fails or runs out of time
+/// closes the connection it made at once, so the server sees this client leave rather than keeping
+/// a channel (and perhaps a UI) nobody reads.
+#[allow(clippy::too_many_arguments)]
+async fn establish_session(
+    route_id: RouteId,
+    handler: NeovimHandler,
+    grid_size: Option<GridSize<u32>>,
+    settings: Arc<Settings>,
+    background: &str,
+    target: SessionTarget<'_>,
+    cwd: Option<&Path>,
+    mode: OpenMode,
+) -> Result<NeovimSession> {
+    let bound = setup_bound(settings.as_ref(), target);
+    let mut connected = None;
+    let setup = create_neovim_session(
+        route_id,
+        handler,
+        grid_size,
+        settings,
+        background,
+        target,
+        cwd,
+        mode,
+        &mut connected,
+    );
+    let result = match bound {
+        Some(within) => match timeout(within, setup).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "nvim did not finish setting up the session within {} s: it is busy or waiting for a key",
+                within.as_secs_f64()
+            )),
+        },
+        None => setup.await,
+    };
+    if result.is_err()
+        && let Some(hang_up) = connected
+    {
+        hang_up.hang_up();
+    }
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create_neovim_session(
     route_id: RouteId,
@@ -242,6 +301,7 @@ async fn create_neovim_session(
     target: SessionTarget<'_>,
     cwd: Option<&Path>,
     mode: OpenMode,
+    connected: &mut Option<session::HangUp>,
 ) -> Result<NeovimSession> {
     let neovim_instance = neovim_instance(settings.as_ref(), target, cwd, mode).await?;
     let explicit_server_address = match &neovim_instance {
@@ -257,10 +317,13 @@ async fn create_neovim_session(
         SessionTarget::Startup | SessionTarget::FreshEmbedded => None,
     };
 
+    let owner = settings.get::<CmdLineSettings>().server_owner;
     #[allow(unused_mut)]
-    let mut session = NeovimSession::new(neovim_instance, handler.clone(), channel_config)
-        .await
-        .context("Could not establish Neovim session")?;
+    let mut session =
+        NeovimSession::new_with_owner(neovim_instance, handler.clone(), channel_config, owner)
+            .await
+            .context("Could not establish Neovim session")?;
+    *connected = Some(session.hang_up.clone());
 
     let api_information = get_api_information(&session.neovim).await?;
     info!("Neovide registered to nvim with channel id {}", api_information.channel);
@@ -486,7 +549,7 @@ impl NeovimRuntime {
         font_config_state.has_font = config.font.is_some();
         settings.set(&font_config_state);
 
-        let session = match self.runtime().block_on(create_neovim_session(
+        let session = match self.runtime().block_on(establish_session(
             route_id,
             editor_handler.clone(),
             grid_size,
@@ -538,7 +601,7 @@ impl NeovimRuntime {
         cwd: Option<&Path>,
     ) -> Result<()> {
         let background = self.current_background();
-        let session = self.runtime().block_on(create_neovim_session(
+        let session = self.runtime().block_on(establish_session(
             route_id,
             handler,
             Some(grid_size),
@@ -554,6 +617,11 @@ impl NeovimRuntime {
 
         Ok(())
     }
+
+    /// A clone of the current session's [`session::HangUp`], for closing the connection from
+    /// another thread; `None` before a session was launched. A later session (a transition) has
+    /// its own: this one keeps ending only the session it came from.
+    pub fn hang_up_handle(&self) -> Option<session::HangUp> { self.hang_up.clone() }
 
     /// Closes the current nvim's stdin: nvim exits on EOF, keeping its swap files (neovibe;
     /// [`session::HangUp`]). Idempotent; nothing before a session was launched.
@@ -606,8 +674,10 @@ impl Drop for NeovimRuntime {
 #[cfg(test)]
 mod tests {
     use super::SessionTarget;
+    use super::SessionTransition;
     use super::api_info::ApiVersion;
     use super::neovim_instance;
+    use super::setup_bound;
     use super::supports_startup_message_capture;
     use crate::bridge::OpenMode;
     use crate::bridge::session::NeovimInstance;
@@ -637,6 +707,35 @@ mod tests {
         assert!(supports_startup_message_capture(&version(12, Some(1))));
         assert!(supports_startup_message_capture(&version(12, None)));
         assert!(supports_startup_message_capture(&version(13, None)));
+    }
+
+    /// Only a session on a server is bounded, and only when the settings bound it: a startup with
+    /// `--server` and every transition (both reach a server), never an nvim the session starts.
+    #[test]
+    fn only_a_session_on_a_server_is_bounded() {
+        let within = std::time::Duration::from_secs(4);
+        let settings = Settings::new();
+        let mut cmdline = CmdLineSettings::default();
+        cmdline.server = None;
+        cmdline.server_setup_within = Some(within);
+        settings.set(&cmdline);
+        assert_eq!(setup_bound(&settings, SessionTarget::Startup), None);
+        assert_eq!(setup_bound(&settings, SessionTarget::FreshEmbedded), None);
+
+        cmdline.server = Some("/run/nvim.sock".to_owned());
+        settings.set(&cmdline);
+        assert_eq!(setup_bound(&settings, SessionTarget::Startup), Some(within));
+        assert_eq!(setup_bound(&settings, SessionTarget::FreshEmbedded), None);
+        let transition = SessionTransition::Connect {
+            address: "/run/other.sock".to_owned(),
+            previous_address: None,
+        };
+        assert_eq!(setup_bound(&settings, SessionTarget::Transition(&transition)), Some(within));
+
+        cmdline.server_setup_within = None;
+        settings.set(&cmdline);
+        assert_eq!(setup_bound(&settings, SessionTarget::Startup), None);
+        assert_eq!(setup_bound(&settings, SessionTarget::Transition(&transition)), None);
     }
 
     #[tokio::test]
