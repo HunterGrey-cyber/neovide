@@ -363,6 +363,13 @@ impl SessionLeaving {
     }
 }
 
+/// How long the way back of a failed `:connect` may take, after `spent` on the attempt: the rest of
+/// the one bound a follow holds the thread for, or none.
+fn way_back_within(spent: Duration) -> Option<Duration> {
+    let left = ATTACH_SETUP_WITHIN.saturating_sub(spent);
+    (!left.is_zero()).then_some(left)
+}
+
 /// What an attached session reports for the transition it ended on.
 fn left_of(transition: &SessionTransition) -> Left {
     match transition {
@@ -840,10 +847,11 @@ impl LiveHarness {
     /// end, since the event loop is shared; only this call, on the harness that owns the session,
     /// sets the new one up, so a host with several harnesses calls it for each after a pump.
     ///
-    /// The setup blocks this thread for at most [`ATTACH_SETUP_WITHIN`]. A followed `:restart`
-    /// is the harness's own nvim from then on; a followed `:connect` reaches a server the harness
-    /// did not start and is set up in attach mode ([`LiveHarnessOptions::server`]'s rules: the
-    /// owner check, the record first, no `ginit.vim`, `remote_clipboard`, quit as a detach). A
+    /// The setup blocks this thread for at most [`ATTACH_SETUP_WITHIN`], the way back of a failed
+    /// `:connect` included. A followed `:restart` is the harness's own nvim from then on; a followed
+    /// `:connect` reaches a server the harness did not start and is set up in attach mode
+    /// ([`LiveHarnessOptions::server`]'s rules: the owner check, the record first, no `ginit.vim`,
+    /// `remote_clipboard`, quit as a detach). A
     /// `:connect` whose server does not answer goes back to the nvim it left when that one still
     /// listens, as Neovide's own window does, and reports nothing followed. Any other failure ends
     /// the session as an exit would, with one line on stderr. `true` when a transition was
@@ -858,7 +866,8 @@ impl LiveHarness {
             return false;
         }
         let to_server = matches!(transition, SessionTransition::Connect { .. });
-        let error = match self.replace_session(&transition, to_server) {
+        let started = Instant::now();
+        let error = match self.replace_session(&transition, to_server, ATTACH_SETUP_WITHIN) {
             Ok(()) => {
                 let mut state = self.state.borrow_mut();
                 state.renderer.clear();
@@ -869,10 +878,12 @@ impl LiveHarness {
             }
             Err(error) => error,
         };
-        if let Some((address, previous)) = transition.connect_retry_addresses() {
+        if let Some(((address, previous), left)) =
+            transition.connect_retry_addresses().zip(way_back_within(started.elapsed()))
+        {
             let back =
                 SessionTransition::Connect { address: previous.to_owned(), previous_address: None };
-            if self.replace_session(&back, false).is_ok() {
+            if self.replace_session(&back, false, left).is_ok() {
                 self.state.borrow_mut().hang_up = self.runtime.hang_up_handle();
                 eprintln!(
                     "[LiveHarness] `:connect {address}` failed ({error:#}); the session is back on the nvim at {previous}"
@@ -891,15 +902,22 @@ impl LiveHarness {
     /// The `:restart` or `:connect` [`follow_if_due`](Self::follow_if_due) followed last, once.
     pub fn take_followed(&self) -> Option<Followed> { self.state.borrow_mut().followed.take() }
 
-    /// Replaces the ended session with one on `transition`'s server, in attach mode or not; the
-    /// harness's settings say which from then on, for the setup and for a later quit.
-    fn replace_session(&mut self, transition: &SessionTransition, attach_mode: bool) -> Result<()> {
+    /// Replaces the ended session with one on `transition`'s server, in attach mode or not, its setup
+    /// bounded by `within`; the harness's settings say which mode from then on, for the setup and
+    /// for a later quit, and a later session's bound is [`ATTACH_SETUP_WITHIN`] again.
+    fn replace_session(
+        &mut self,
+        transition: &SessionTransition,
+        attach_mode: bool,
+        within: Duration,
+    ) -> Result<()> {
         let mut cmdline_settings = self.settings.get::<CmdLineSettings>();
         cmdline_settings.attach_mode = attach_mode;
+        cmdline_settings.server_setup_within = Some(within);
         self.settings.set(&cmdline_settings);
         let grid_size = self.state.borrow().renderer.get_grid_size();
         let proxy = self.shared.event_loop.borrow().create_proxy();
-        self.runtime.replace_session(
+        let replaced = self.runtime.replace_session(
             self.route_id,
             proxy,
             self.neovim_handler.clone(),
@@ -907,7 +925,10 @@ impl LiveHarness {
             self.settings.clone(),
             SessionTarget::Transition(transition),
             None,
-        )
+        );
+        cmdline_settings.server_setup_within = Some(ATTACH_SETUP_WITHIN);
+        self.settings.set(&cmdline_settings);
+        replaced
     }
 
     /// neovibe: the headless event loop's own fd (winit's calloop epoll fd), readable whenever an
@@ -1624,6 +1645,16 @@ mod tests {
             "an attached session followed a restart"
         );
         assert_eq!(session_end(true, None), SessionEnd::Exited(None));
+    }
+
+    /// A follow holds the thread for one bound in all: the way back of a failed `:connect` gets what
+    /// the attempt left of it, and none once it is spent.
+    #[test]
+    fn the_way_back_shares_the_follows_one_bound() {
+        assert_eq!(way_back_within(Duration::ZERO), Some(ATTACH_SETUP_WITHIN));
+        assert_eq!(way_back_within(Duration::from_secs(3)), Some(Duration::from_secs(1)));
+        assert_eq!(way_back_within(ATTACH_SETUP_WITHIN), None);
+        assert_eq!(way_back_within(Duration::from_secs(9)), None);
     }
 
     /// A followed `:connect` names the server it left (the old session's address), for a host that
