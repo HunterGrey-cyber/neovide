@@ -33,29 +33,38 @@
 //! Requires a real `nvim` (>= 0.10, this was validated against 0.12.5) on `$PATH`. Run with:
 //!
 //!     cargo run --example embedded_nvim_smoke
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use clap::Parser;
-use neovide::{
-    bridge::{NeovimRuntime, OpenMode, ParallelCommand, SerialCommand, send_ui},
-    clipboard::{Clipboard, ClipboardHandle},
-    cmd_line::CmdLineSettings,
-    renderer::{
-        Renderer, RendererSettings, cursor_renderer::CursorSettings,
-        progress_bar::ProgressBarSettings,
-    },
-    running_tracker::RunningTracker,
-    settings::{Config, Settings},
-    units::GridSize,
-    window::{EventPayload, EventTarget, RouteId, UserEvent, WindowSettings, create_event_loop},
-};
-use winit::{
-    application::ApplicationHandler, event::WindowEvent, event_loop::ActiveEventLoop,
-    platform::pump_events::EventLoopExtPumpEvents, window::WindowId,
-};
+use neovide::bridge::NeovimRuntime;
+use neovide::bridge::OpenMode;
+use neovide::bridge::ParallelCommand;
+use neovide::bridge::SerialCommand;
+use neovide::bridge::send_ui;
+use neovide::clipboard::Clipboard;
+use neovide::clipboard::ClipboardHandle;
+use neovide::cmd_line::CmdLineSettings;
+use neovide::renderer::Renderer;
+use neovide::renderer::RendererSettings;
+use neovide::renderer::cursor_renderer::CursorSettings;
+use neovide::renderer::progress_bar::ProgressBarSettings;
+use neovide::running_tracker::RunningTracker;
+use neovide::settings::Config;
+use neovide::settings::Settings;
+use neovide::units::GridSize;
+use neovide::window::EventPayload;
+use neovide::window::EventTarget;
+use neovide::window::RouteId;
+use neovide::window::UserEvent;
+use neovide::window::WindowSettings;
+use neovide::window::create_event_loop;
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::platform::pump_events::EventLoopExtPumpEvents;
+use winit::window::WindowId;
 
 /// The whole "turn arriving `EventPayload`s into renderer/editor state" seam, minus everything
 /// `WinitWindowWrapper`/`Application` do beyond that (window lifecycle, IME, settings hot-reload,

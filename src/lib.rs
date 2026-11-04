@@ -76,7 +76,6 @@ pub mod window;
 // reference via `crate::` are imported here — main.rs's other same-looking imports (`Config`,
 // `Settings`, `Application`, ...) are there for main.rs's own direct use in `fn main`, which this
 // lib has no equivalent of.
+pub use channel_utils::*;
 use cmd_line::CmdLineSettings;
 use window::WindowSettings;
-
-pub use channel_utils::*;

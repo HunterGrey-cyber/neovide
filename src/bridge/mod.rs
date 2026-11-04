@@ -607,8 +607,8 @@ impl Drop for NeovimRuntime {
 mod tests {
     use super::SessionTarget;
     use super::api_info::ApiVersion;
-    use super::supports_startup_message_capture;
     use super::neovim_instance;
+    use super::supports_startup_message_capture;
     use crate::bridge::OpenMode;
     use crate::bridge::session::NeovimInstance;
     use crate::cmd_line::CmdLineSettings;

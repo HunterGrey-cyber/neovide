@@ -13,8 +13,11 @@
 //! Run with:
 //!
 //!     cargo run --example demo_harness_offscreen
-use neovide::{demo_harness::DemoHarness, units::PixelRect};
-use skia_safe::{Color, IPoint, surfaces};
+use neovide::demo_harness::DemoHarness;
+use neovide::units::PixelRect;
+use skia_safe::Color;
+use skia_safe::IPoint;
+use skia_safe::surfaces;
 
 const CANVAS_SIZE: (i32, i32) = (800, 400);
 // A sub-rect of the canvas — deliberately not starting at (0, 0) and not covering the whole

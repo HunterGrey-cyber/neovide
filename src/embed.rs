@@ -7,41 +7,55 @@
 // in the binary starts `run`, so most of it is unused there.
 #![allow(dead_code)]
 
-use std::{
-    cell::{Cell, RefCell},
-    env,
-    fs::{File, OpenOptions, create_dir_all},
-    io::Write,
-    panic::{PanicHookInfo, set_hook},
-    path::PathBuf,
-    process::ExitCode,
-    rc::Rc,
-    sync::{Arc, OnceLock},
-    time::{Duration, SystemTime},
-};
+use std::cell::Cell;
+use std::cell::RefCell;
+use std::env;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::create_dir_all;
+use std::io::Write;
+use std::panic::PanicHookInfo;
+use std::panic::set_hook;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
+use std::time::SystemTime;
 
 use anyhow::Result;
 use backtrace::Backtrace;
 use flexi_logger::Logger;
 use log::trace;
-use time::{OffsetDateTime, macros::format_description};
-use winit::{error::EventLoopError, event_loop::EventLoopProxy, window::WindowId};
+use time::OffsetDateTime;
+use time::macros::format_description;
+use winit::error::EventLoopError;
+use winit::event_loop::EventLoopProxy;
+use winit::window::WindowId;
 
-use crate::{
-    clipboard::{Clipboard, ClipboardHandle},
-    cmd_line,
-    errors::{StartupErrorOutput, handle_startup_errors, report_startup_error},
-    profiling::startup_profiler,
-    renderer::{
-        RendererSettings, cursor_renderer::CursorSettings, progress_bar::ProgressBarSettings,
-    },
-    settings::{Config, Settings, load_last_window_settings, neovide_std_datapath},
-    version::BUILD_VERSION,
-    window::{
-        Application, EventPayload, UserEvent, WindowSettings, create_event_loop,
-        determine_grid_size, determine_window_size,
-    },
-};
+use crate::clipboard::Clipboard;
+use crate::clipboard::ClipboardHandle;
+use crate::cmd_line;
+use crate::errors::StartupErrorOutput;
+use crate::errors::handle_startup_errors;
+use crate::errors::report_startup_error;
+use crate::profiling::startup_profiler;
+use crate::renderer::RendererSettings;
+use crate::renderer::cursor_renderer::CursorSettings;
+use crate::renderer::progress_bar::ProgressBarSettings;
+use crate::settings::Config;
+use crate::settings::Settings;
+use crate::settings::load_last_window_settings;
+use crate::settings::neovide_std_datapath;
+use crate::version::BUILD_VERSION;
+use crate::window::Application;
+use crate::window::EventPayload;
+use crate::window::UserEvent;
+use crate::window::WindowSettings;
+use crate::window::create_event_loop;
+use crate::window::determine_grid_size;
+use crate::window::determine_window_size;
 
 const DEFAULT_BACKTRACES_FILE: &str = "neovide_backtraces.log";
 const BACKTRACES_FILE_ENV_VAR: &str = "NEOVIDE_BACKTRACES";
@@ -67,21 +81,15 @@ pub enum EmbedEvent {
 
 pub trait Embedder {
     /// Physical pixels to keep free at the window's right edge, for the given inner width.
-    fn reserved_right(&self, _inner_width_px: u32, _scale_factor: f64) -> u32 {
-        0
-    }
+    fn reserved_right(&self, _inner_width_px: u32, _scale_factor: f64) -> u32 { 0 }
     /// Whether the editor holds the keys; while it does not, window focus changes are not passed to nvim.
-    fn editor_has_keys(&self) -> bool {
-        true
-    }
+    fn editor_has_keys(&self) -> bool { true }
     /// The window exists: add views to it.
     fn window_created(&self, _window: &winit::window::Window, _proxy: EmbedProxy) {}
     /// A frame was drawn, in this much render time (not counting the wait for the next drawable).
     fn frame_drawn(&self, _render: Duration) {}
     /// The window's close button was pressed: `false` keeps the window (the embedder asks the user first).
-    fn close_requested(&self) -> bool {
-        true
-    }
+    fn close_requested(&self) -> bool { true }
 }
 
 #[derive(Clone)]
@@ -113,13 +121,9 @@ fn with_embedder<T>(f: impl FnOnce(&dyn Embedder) -> T) -> Option<T> {
     embedder.map(|e| f(&*e))
 }
 
-pub(crate) fn data_dir() -> Option<PathBuf> {
-    CONFIG.get().and_then(|c| c.data_dir.clone())
-}
+pub(crate) fn data_dir() -> Option<PathBuf> { CONFIG.get().and_then(|c| c.data_dir.clone()) }
 
-pub(crate) fn config_file() -> Option<PathBuf> {
-    CONFIG.get().and_then(|c| c.config_file.clone())
-}
+pub(crate) fn config_file() -> Option<PathBuf> { CONFIG.get().and_then(|c| c.config_file.clone()) }
 
 /// The width to keep free at the right edge. Never more than what Neovide's own padding leaves of the window, so
 /// the editor keeps a non-negative width however wide the embedder asks.
@@ -153,13 +157,9 @@ pub(crate) fn window_created(
     with_embedder(|e| e.window_created(window, EmbedProxy { proxy, window: id }));
 }
 
-pub(crate) fn frame_drawn(render: Duration) {
-    with_embedder(|e| e.frame_drawn(render));
-}
+pub(crate) fn frame_drawn(render: Duration) { with_embedder(|e| e.frame_drawn(render)); }
 
-pub(crate) fn close_requested() -> bool {
-    with_embedder(|e| e.close_requested()).unwrap_or(true)
-}
+pub(crate) fn close_requested() -> bool { with_embedder(|e| e.close_requested()).unwrap_or(true) }
 
 /// Runs Neovide with the window hosted by the calling application. Returns when the event loop ends.
 pub fn run(config: EmbedConfig, embedder: Rc<dyn Embedder>) -> ExitCode {
@@ -399,12 +399,8 @@ mod tests {
 
     struct Wide(u32);
     impl super::Embedder for Wide {
-        fn reserved_right(&self, _inner: u32, _scale: f64) -> u32 {
-            self.0
-        }
-        fn editor_has_keys(&self) -> bool {
-            false
-        }
+        fn reserved_right(&self, _inner: u32, _scale: f64) -> u32 { self.0 }
+        fn editor_has_keys(&self) -> bool { false }
     }
 
     #[test]

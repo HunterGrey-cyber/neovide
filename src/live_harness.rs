@@ -46,42 +46,58 @@
 //! restore step, can turn the capture off through
 //! [`LiveHarnessOptions::startup_message_capture`] — that field's doc has the measurement and the
 //! cost.
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    rc::{Rc, Weak},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::rc::Weak;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Context;
+use anyhow::Result;
 use clap::Parser;
 use skia_safe::Canvas;
-use winit::{
-    application::ApplicationHandler,
-    event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
-    platform::pump_events::EventLoopExtPumpEvents,
-    window::WindowId,
-};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::EventLoop;
+use winit::platform::pump_events::EventLoopExtPumpEvents;
+use winit::window::WindowId;
 
-use crate::{
-    bridge::{
-        NeovimHandler, NeovimRuntime, OpenMode, ParallelCommand, SerialCommand, send_ui,
-        unregister_route_handler,
-    },
-    clipboard::{Clipboard, ClipboardHandle},
-    cmd_line::CmdLineSettings,
-    renderer::{
-        DrawCommandResult, Renderer, RendererSettings, StartupMessageFlush,
-        cursor_renderer::CursorSettings, progress_bar::ProgressBarSettings,
-        rendered_window::BASE_GRID_ID,
-    },
-    running_tracker::RunningTracker,
-    settings::{Config, Settings, clamped_grid_size},
-    units::{GridRect, GridScale, GridSize, PixelPos, PixelRect},
-    window::{EventPayload, EventTarget, RouteId, UserEvent, WindowSettings, create_event_loop},
-};
+use crate::bridge::NeovimHandler;
+use crate::bridge::NeovimRuntime;
+use crate::bridge::OpenMode;
+use crate::bridge::ParallelCommand;
+use crate::bridge::SerialCommand;
+use crate::bridge::send_ui;
+use crate::bridge::unregister_route_handler;
+use crate::clipboard::Clipboard;
+use crate::clipboard::ClipboardHandle;
+use crate::cmd_line::CmdLineSettings;
+use crate::renderer::DrawCommandResult;
+use crate::renderer::Renderer;
+use crate::renderer::RendererSettings;
+use crate::renderer::StartupMessageFlush;
+use crate::renderer::cursor_renderer::CursorSettings;
+use crate::renderer::progress_bar::ProgressBarSettings;
+use crate::renderer::rendered_window::BASE_GRID_ID;
+use crate::running_tracker::RunningTracker;
+use crate::settings::Config;
+use crate::settings::Settings;
+use crate::settings::clamped_grid_size;
+use crate::units::GridRect;
+use crate::units::GridScale;
+use crate::units::GridSize;
+use crate::units::PixelPos;
+use crate::units::PixelRect;
+use crate::window::EventPayload;
+use crate::window::EventTarget;
+use crate::window::RouteId;
+use crate::window::UserEvent;
+use crate::window::WindowSettings;
+use crate::window::create_event_loop;
 
 /// [`LiveHarness::render_frame`]'s internal pump never blocks: it only ever drains whatever is
 /// already queued. A host driving this once per paint (e.g. a `GtkGLArea` inside a shared GLib
@@ -284,9 +300,7 @@ impl SharedEventLoop {
         self.routes.borrow_mut().insert(route_id, Rc::downgrade(state));
     }
 
-    fn deregister(&self, route_id: RouteId) {
-        self.routes.borrow_mut().remove(&route_id);
-    }
+    fn deregister(&self, route_id: RouteId) { self.routes.borrow_mut().remove(&route_id); }
 }
 
 /// The [`ApplicationHandler`] the shared loop is pumped with: routes each `EventPayload` to the
@@ -443,15 +457,11 @@ pub struct LiveHarness {
 /// harness itself needs a live nvim to construct, and this is the one decision worth a test.
 /// Exact comparison is deliberate -- the value comes from nvim verbatim, so an unchanged
 /// variable compares equal bit for bit, and any assignment at all is worth one resync.
-fn scale_factor_changed(last: Option<f32>, current: f32) -> bool {
-    last != Some(current)
-}
+fn scale_factor_changed(last: Option<f32>, current: f32) -> bool { last != Some(current) }
 
 /// Whether a focus report is a change worth sending on. Split out of
 /// [`LiveHarness::set_focused`] because the harness itself needs a live nvim to construct.
-fn focus_changed(last: Option<bool>, now: bool) -> bool {
-    last != Some(now)
-}
+fn focus_changed(last: Option<bool>, now: bool) -> bool { last != Some(now) }
 
 impl LiveHarness {
     /// `LiveHarness::with_options(LiveHarnessOptions { os_scale_factor, ..Default::default() })`
@@ -592,9 +602,7 @@ impl LiveHarness {
     /// only if the host wants to drain events on a different cadence than it repaints (e.g. an
     /// idle callback that runs more often than paints, for lower input-round-trip latency).
     /// Pumping redundantly is harmless.
-    pub fn pump(&mut self, timeout: Duration) {
-        self.shared.pump(timeout);
-    }
+    pub fn pump(&mut self, timeout: Duration) { self.shared.pump(timeout); }
 
     /// neovibe: the headless event loop's own fd (winit's calloop epoll fd), readable whenever an
     /// `EventPayload` -- a redraw batch, a setting change, nvim's exit -- is waiting. A host that
@@ -762,9 +770,20 @@ impl LiveHarness {
     /// compare `floor()` before and after, call this once per integer step crossed) — this
     /// method itself does no accumulation. See [`send_mouse_button`](Self::send_mouse_button) for
     /// what `grid_pos`/`modifier_string` mean and the single-base-grid caveat.
-    pub fn send_mouse_scroll(&mut self, direction: &str, grid_pos: (u32, u32), modifier_string: &str) {
+    pub fn send_mouse_scroll(
+        &mut self,
+        direction: &str,
+        grid_pos: (u32, u32),
+        modifier_string: &str,
+    ) {
         send_ui(
-            SerialCommand::scroll(direction, BASE_GRID_ID, grid_pos, 1, modifier_string.to_string()),
+            SerialCommand::scroll(
+                direction,
+                BASE_GRID_ID,
+                grid_pos,
+                1,
+                modifier_string.to_string(),
+            ),
             &self.neovim_handler,
         );
     }
@@ -776,9 +795,7 @@ impl LiveHarness {
     /// needs this to convert a pixel-sized viewport into the (cols, rows) to pass to
     /// [`resize_grid`](Self::resize_grid) — e.g. `pixel_size / harness.grid_scale()` (see
     /// `units::GridScale`'s `Div` impl) gives a `GridSize<f32>` to floor and clamp.
-    pub fn grid_scale(&self) -> GridScale {
-        self.state.borrow().renderer.grid_renderer.grid_scale
-    }
+    pub fn grid_scale(&self) -> GridScale { self.state.borrow().renderer.grid_renderer.grid_scale }
 
     /// The top-left corner of the cursor's current *destination* cell, in the same pixel space the
     /// `content_region` handed to [`render_frame`](Self::render_frame) is expressed in — i.e. the
@@ -809,9 +826,7 @@ impl LiveHarness {
     /// The live grid size currently in effect, as last established by redraw traffic — the same
     /// value [`render_frame`](Self::render_frame) falls back to when its own `content_region`
     /// argument is `None`.
-    pub fn get_grid_size(&self) -> GridSize<u32> {
-        self.state.borrow().renderer.get_grid_size()
-    }
+    pub fn get_grid_size(&self) -> GridSize<u32> { self.state.borrow().renderer.get_grid_size() }
 
     /// Asks nvim to resize its own UI grid to `grid_size` (clamped via
     /// [`crate::settings::clamped_grid_size`], the same clamp
@@ -849,7 +864,10 @@ impl LiveHarness {
     pub fn resize_grid(&mut self, grid_size: GridSize<u32>) {
         let grid_size = clamped_grid_size(&grid_size);
         send_ui(
-            ParallelCommand::Resize { width: grid_size.width.into(), height: grid_size.height.into() },
+            ParallelCommand::Resize {
+                width: grid_size.width.into(),
+                height: grid_size.height.into(),
+            },
             &self.neovim_handler,
         );
     }
@@ -877,7 +895,8 @@ impl LiveHarness {
         }
         self.last_focus = Some(focused);
         self.state.borrow_mut().renderer.handle_event(&WindowEvent::Focused(focused));
-        let command = if focused { ParallelCommand::FocusGained } else { ParallelCommand::FocusLost };
+        let command =
+            if focused { ParallelCommand::FocusGained } else { ParallelCommand::FocusLost };
         send_ui(command, &self.neovim_handler);
     }
 
@@ -886,9 +905,7 @@ impl LiveHarness {
     /// follow the variable. It changes when nvim assigns the variable (a `:let`, a mapping, an
     /// `init.lua` line) and Neovide's watcher reports it, and it starts at a value `init.lua` set
     /// before `ui_attach` if there was one. Cheap: one clone of a small settings struct.
-    pub fn fullscreen_setting(&self) -> bool {
-        self.settings.get::<WindowSettings>().fullscreen
-    }
+    pub fn fullscreen_setting(&self) -> bool { self.settings.get::<WindowSettings>().fullscreen }
 
     /// Sets `g:neovide_fullscreen` in nvim (neovibe). For a host whose window changed fullscreen
     /// state for a reason nvim did not see -- its own key, the compositor -- so the variable keeps
@@ -909,9 +926,7 @@ impl LiveHarness {
     /// reported: [`render_frame`](Self::render_frame) applies it to the renderer itself (see
     /// [`apply_scale_factor_setting`](Self::apply_scale_factor_setting)). A host reads it to scale
     /// anything of its own alongside the editor.
-    pub fn scale_factor_setting(&self) -> f32 {
-        self.settings.get::<WindowSettings>().scale_factor
-    }
+    pub fn scale_factor_setting(&self) -> f32 { self.settings.get::<WindowSettings>().scale_factor }
 
     /// Sets `g:neovide_scale_factor` in nvim (neovibe), for a host that zooms from a key nvim never
     /// sees. Asynchronous, like [`set_fullscreen_setting`](Self::set_fullscreen_setting): the
@@ -957,9 +972,7 @@ impl LiveHarness {
     /// the renderer since construction -- not how many frames have been rendered, and not how many
     /// times `g:neovide_scale_factor` has been read. A test can hold this to "does not move across
     /// N idle frames" to prove the change gate, not just its absence of a crash, is still there.
-    pub fn scale_factor_resyncs(&self) -> u64 {
-        self.scale_factor_resyncs
-    }
+    pub fn scale_factor_resyncs(&self) -> u64 { self.scale_factor_resyncs }
 
     /// The OS/display scale the renderer rasterizes at (neovibe, v1 P2) -- as last set by
     /// [`set_os_scale_factor`](Self::set_os_scale_factor), or the value passed to
@@ -967,9 +980,7 @@ impl LiveHarness {
     /// [`scale_factor_setting`](Self::scale_factor_setting), which is nvim's own
     /// `g:neovide_scale_factor` (the *user* zoom); the renderer's actual cell size is their
     /// product (`renderer::Renderer`'s private `update_scale_factor`).
-    pub fn os_scale_factor(&self) -> f64 {
-        self.state.borrow().renderer.os_scale_factor
-    }
+    pub fn os_scale_factor(&self) -> f64 { self.state.borrow().renderer.os_scale_factor }
 
     /// Re-rasterizes at a new OS/display scale (neovibe, v1 P2): the counterpart to
     /// [`apply_scale_factor_setting`](Self::apply_scale_factor_setting) for the *other* half of
@@ -1016,48 +1027,36 @@ impl LiveHarness {
     /// scale since construction -- the same shape as [`scale_factor_resyncs`] for the user-scale
     /// side, and for the same reason: a test (or a host) can hold this to "does not move across N
     /// idle frames" to prove the change gate, not just the absence of a crash, is still there.
-    pub fn os_scale_factor_resyncs(&self) -> u64 {
-        self.os_scale_factor_resyncs
-    }
+    pub fn os_scale_factor_resyncs(&self) -> u64 { self.os_scale_factor_resyncs }
 
     /// A clone of the underlying [`NeovimHandler`] — the same escape hatch real Neovide's own
     /// `window::window_wrapper::RouteWindow` exposes as a `pub` field, for anything beyond plain
     /// text input this harness's own API doesn't cover (arbitrary `nvim_command`/buffer
     /// introspection/etc., via `handler.clone_current_neovim()`). Cheap to clone (`Arc`-backed).
-    pub fn neovim_handler(&self) -> NeovimHandler {
-        self.neovim_handler.clone()
-    }
+    pub fn neovim_handler(&self) -> NeovimHandler { self.neovim_handler.clone() }
 
     /// Whether nvim's UI has produced enough real content that real Neovide would consider it
     /// safe to first reveal its window ([`DrawCommandResult::should_show`] — the same flag
     /// `WinitWindowWrapper::handle_draw_commands` uses for its own `UIState::Initing ->
     /// FirstFrame` transition). Monotonic: never goes back to `false`.
-    pub fn is_ready(&self) -> bool {
-        self.state.borrow().is_ready
-    }
+    pub fn is_ready(&self) -> bool { self.state.borrow().is_ready }
 
     /// Count of `DrawCommandBatch` events applied so far — increases whenever new redraw traffic
     /// has been applied to the renderer since construction. A cheap "did anything new happen"
     /// signal; a host that just repaints unconditionally every frame doesn't need this.
-    pub fn redraw_batches_seen(&self) -> u64 {
-        self.state.borrow().redraw_batches_seen
-    }
+    pub fn redraw_batches_seen(&self) -> u64 { self.state.borrow().redraw_batches_seen }
 
     /// Whether a real `UserEvent::NeovimExited` has been observed — nvim's child process/IO
     /// stream finished (`bridge::mod::run`'s own doc). Also `true` after
     /// [`shutdown`](Self::shutdown) observed it.
-    pub fn has_neovim_exited(&self) -> bool {
-        self.state.borrow().neovim_exited
-    }
+    pub fn has_neovim_exited(&self) -> bool { self.state.borrow().neovim_exited }
 
     /// Closes nvim's stdin (neovibe, 2026-09-27): nvim exits on EOF, keeping the swap files of its
     /// modified buffers. Never `:qa!`. An nvim that does not exit on EOF -- a `:confirm` dialog is
     /// up, or it is busy in an external command -- is the host's to end: this harness does not know
     /// its pid (a `nvim` launcher may stand between). Idempotent; what arrives for nvim afterwards
     /// fails with `BrokenPipe`.
-    pub fn hang_up(&mut self) {
-        self.runtime.hang_up_neovim();
-    }
+    pub fn hang_up(&mut self) { self.runtime.hang_up_neovim(); }
 
     /// Shuts down the real nvim connection: closes nvim's stdin ([`hang_up`](Self::hang_up); never
     /// `:qa!`, neovibe 2026-09-27 -- until then this sent `ParallelCommand::Quit` with

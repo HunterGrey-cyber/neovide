@@ -11,22 +11,32 @@
 //! Nothing in this module touches `bridge`'s real RPC/msgpack parsing, `window::application`, or
 //! `window::window_wrapper`'s actual event-loop-driving code — it only calls already-`pub` methods
 //! on `editor`/`renderer` types, exactly like a real `Editor` does internally.
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use skia_safe::{Canvas, Color4f};
+use skia_safe::Canvas;
+use skia_safe::Color4f;
 
-use crate::{
-    bridge::GridLineCell,
-    cmd_line::CmdLineSettings,
-    editor::{Colors, Cursor, CursorShape, DrawCommandBatcher, Style, Window, WindowType},
-    renderer::{
-        DrawCommand, Renderer, RendererSettings, cursor_renderer::CursorSettings,
-        progress_bar::ProgressBarSettings,
-    },
-    settings::{Config, Settings},
-    units::{GridRect, GridSize, PixelRect},
-    window::WindowSettings,
-};
+use crate::bridge::GridLineCell;
+use crate::cmd_line::CmdLineSettings;
+use crate::editor::Colors;
+use crate::editor::Cursor;
+use crate::editor::CursorShape;
+use crate::editor::DrawCommandBatcher;
+use crate::editor::Style;
+use crate::editor::Window;
+use crate::editor::WindowType;
+use crate::renderer::DrawCommand;
+use crate::renderer::Renderer;
+use crate::renderer::RendererSettings;
+use crate::renderer::cursor_renderer::CursorSettings;
+use crate::renderer::progress_bar::ProgressBarSettings;
+use crate::settings::Config;
+use crate::settings::Settings;
+use crate::units::GridRect;
+use crate::units::GridSize;
+use crate::units::PixelRect;
+use crate::window::WindowSettings;
 
 /// Grid dimensions (columns, rows) of the demo's single fabricated editor grid.
 const DEMO_GRID_SIZE: (u64, u64) = (40, 10);

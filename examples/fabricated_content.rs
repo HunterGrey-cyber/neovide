@@ -9,18 +9,25 @@
 //!     cargo run --example fabricated_content
 use std::sync::Arc;
 
-use neovide::{
-    bridge::GridLineCell,
-    cmd_line::CmdLineSettings,
-    editor::{Colors, Cursor, CursorShape, DrawCommandBatcher, Style, Window, WindowType},
-    renderer::{
-        DrawCommand, Renderer, RendererSettings, cursor_renderer::CursorSettings,
-        progress_bar::ProgressBarSettings,
-    },
-    settings::{Config, Settings},
-    units::{GridRect, GridSize},
-    window::WindowSettings,
-};
+use neovide::bridge::GridLineCell;
+use neovide::cmd_line::CmdLineSettings;
+use neovide::editor::Colors;
+use neovide::editor::Cursor;
+use neovide::editor::CursorShape;
+use neovide::editor::DrawCommandBatcher;
+use neovide::editor::Style;
+use neovide::editor::Window;
+use neovide::editor::WindowType;
+use neovide::renderer::DrawCommand;
+use neovide::renderer::Renderer;
+use neovide::renderer::RendererSettings;
+use neovide::renderer::cursor_renderer::CursorSettings;
+use neovide::renderer::progress_bar::ProgressBarSettings;
+use neovide::settings::Config;
+use neovide::settings::Settings;
+use neovide::units::GridRect;
+use neovide::units::GridSize;
+use neovide::window::WindowSettings;
 
 fn main() {
     // --- Construct a Renderer with no live Neovim connection and no winit window/GL surface. ---

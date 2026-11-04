@@ -24,13 +24,16 @@
 //! Requires a real `nvim` (>= 0.10, this was validated against 0.12.5) on `$PATH`. Run with:
 //!
 //!     cargo run --example live_harness_offscreen
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
-use neovide::{
-    live_harness::{LiveHarness, LiveHarnessOptions},
-    units::{GridSize, PixelRect},
-};
-use skia_safe::{Color, IPoint, surfaces};
+use neovide::live_harness::LiveHarness;
+use neovide::live_harness::LiveHarnessOptions;
+use neovide::units::GridSize;
+use neovide::units::PixelRect;
+use skia_safe::Color;
+use skia_safe::IPoint;
+use skia_safe::surfaces;
 
 const CANVAS_SIZE: (i32, i32) = (800, 400);
 // A sub-rect of the canvas — deliberately not starting at (0, 0) and not covering the whole
@@ -82,13 +85,10 @@ fn main() {
 
     // --- 1. Wait for nvim's real initial redraw traffic (ui_attach's first grid_resize/grid_line
     // batch + Flush) to reach `is_ready()`. ---
-    let became_ready = render_until(
-        &mut harness,
-        &mut surface,
-        &content_region,
-        Duration::from_secs(15),
-        |h| h.is_ready(),
-    );
+    let became_ready =
+        render_until(&mut harness, &mut surface, &content_region, Duration::from_secs(15), |h| {
+            h.is_ready()
+        });
     assert!(
         became_ready && !harness.has_neovim_exited(),
         "LiveHarness never became ready within 15s (ui_attach likely never completed) — \
@@ -114,13 +114,10 @@ fn main() {
     println!("[example] sending keystroke: ihello neovibe<Esc>");
     harness.send_text_input("ihello neovibe<Esc>");
 
-    let got_response = render_until(
-        &mut harness,
-        &mut surface,
-        &content_region,
-        Duration::from_secs(15),
-        |h| h.redraw_batches_seen() > baseline_batches,
-    );
+    let got_response =
+        render_until(&mut harness, &mut surface, &content_region, Duration::from_secs(15), |h| {
+            h.redraw_batches_seen() > baseline_batches
+        });
     assert!(
         got_response && !harness.has_neovim_exited(),
         "no redraw traffic after sending a keystroke within 15s"

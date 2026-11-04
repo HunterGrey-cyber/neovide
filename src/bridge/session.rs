@@ -10,19 +10,19 @@
 use core::fmt;
 use std::collections::VecDeque;
 use std::io::Error;
+use std::io::ErrorKind;
 use std::io::Result;
+use std::pin::Pin;
 #[cfg(target_os = "windows")]
 use std::process::Child;
 use std::process::ExitStatus;
 use std::process::Stdio;
-use std::time::Duration;
-use std::io::ErrorKind;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context as TaskContext;
 use std::task::Poll;
 use std::task::Waker;
+use std::time::Duration;
 
 use anyhow::Context;
 use nvim_rs::Handler;
@@ -100,13 +100,9 @@ fn normalize_windows_pipe_address(address: String) -> String {
 pub struct HangUp(Arc<Mutex<Option<BoxedWriter>>>);
 
 impl HangUp {
-    fn new(writer: BoxedWriter) -> Self {
-        Self(Arc::new(Mutex::new(Some(writer))))
-    }
+    fn new(writer: BoxedWriter) -> Self { Self(Arc::new(Mutex::new(Some(writer)))) }
 
-    fn writer(&self) -> HangUpWriter {
-        HangUpWriter(self.0.clone())
-    }
+    fn writer(&self) -> HangUpWriter { HangUpWriter(self.0.clone()) }
 
     /// Closes nvim's stdin. Idempotent. A pipe closes when it is dropped; a socket
     /// (`NEOVIDE_SERVER`) is shut for writing first, since its read half keeps it open and the

@@ -2,10 +2,12 @@
 //! application's own view holds the keys. nvim hears FocusLost when the view takes the keys and FocusGained when
 //! the editor gets them back, and the cursor is drawn unfocused in between. Declared from `window_wrapper.rs` so
 //! it can reach the route's state.
-use winit::{event::WindowEvent, window::WindowId};
+use winit::event::WindowEvent;
+use winit::window::WindowId;
 
 use super::WinitWindowWrapper;
-use crate::{embed::EmbedEvent, window::EventTarget};
+use crate::embed::EmbedEvent;
+use crate::window::EventTarget;
 
 impl WinitWindowWrapper {
     pub(super) fn handle_embed_event(&mut self, target: EventTarget, event: EmbedEvent) {
