@@ -24,6 +24,11 @@ local COMMANDS = {
     "NeovideConfig",
 }
 
+-- How often the record looks at its channel until that channel's UI is up.
+local WATCH_MS = 500
+
+local uv = vim.uv or vim.loop
+
 local function group_exists(name)
     return (pcall(vim.api.nvim_get_autocmds, { group = name }))
 end
@@ -111,6 +116,9 @@ if type(previous) == "table" and type(previous.before) == "table" and type(previ
     if previous.leave then
         pcall(vim.api.nvim_del_autocmd, previous.leave)
     end
+    if previous.stop_watch then
+        previous.stop_watch()
+    end
 else
     before = {
         globals = neovide_globals(),
@@ -135,7 +143,17 @@ else
     made = { commands = {}, watchers = {}, options = {}, clipboard = false, watch_global = nil }
 end
 
-local attach = { chan = opts.chan, before = before, made = made, torn = false, leave = nil }
+local attach = { chan = opts.chan, before = before, made = made, torn = false, leave = nil, watch = nil }
+
+-- Stops the look at the channel that runs until its UI is up; nothing when there is none.
+function attach.stop_watch()
+    local timer = attach.watch
+    attach.watch = nil
+    if timer and not timer:is_closing() then
+        timer:stop()
+        timer:close()
+    end
+end
 
 -- A command of the person's that existed before the attach stays theirs.
 function attach.may_define(name)
@@ -173,6 +191,7 @@ function attach.cleanup(chan)
         return false
     end
     attach.torn = true
+    attach.stop_watch()
     pcall(vim.api.nvim_del_autocmd, attach.leave)
 
     for _, name in ipairs(GROUPS) do
@@ -247,6 +266,43 @@ attach.leave = vim.api.nvim_create_autocmd("UILeave", {
         end
     end,
 })
+
+-- Before its UI attaches, nothing reports the channel's end: a launch that ends after this record and before
+-- `nvim_ui_attach` (the setup's bound, an editor dropped on the way) would leave the record and whatever the setup
+-- had put in. So while that channel has no UI up, a timer looks at it every WATCH_MS and runs the cleanup once the
+-- channel is gone; once the UI is up, the leave hook above takes over and the timer stops. A channel that is not
+-- open when the record is made gets no timer.
+local function chan_open(chan)
+    local ok, info = pcall(vim.api.nvim_get_chan_info, chan)
+    return ok and type(info) == "table" and info.id ~= nil
+end
+
+local function ui_up(chan)
+    for _, ui in ipairs(vim.api.nvim_list_uis()) do
+        if ui.chan == chan then
+            return true
+        end
+    end
+    return false
+end
+
+if uv and chan_open(attach.chan) then
+    attach.watch = uv.new_timer()
+    attach.watch:start(WATCH_MS, WATCH_MS, function()
+        vim.schedule(function()
+            if attach.torn or rawget(_G, "__neovide_attach") ~= attach then
+                attach.stop_watch()
+                return
+            end
+            if ui_up(attach.chan) then
+                attach.stop_watch()
+            elseif not chan_open(attach.chan) then
+                -- The cleanup stops the timer.
+                attach.cleanup(attach.chan)
+            end
+        end)
+    end)
+end
 
 rawset(_G, "__neovide_attach", attach)
 return true

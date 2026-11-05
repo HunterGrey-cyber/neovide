@@ -188,6 +188,13 @@ mod tests {
         lua_case("the_record_goes_when_its_ui_leaves", false);
     }
 
+    /// A launch that ends after the record and before its UI attaches leaves nothing: the record looks at its
+    /// channel until a UI of it is up, and runs the cleanup once the channel is gone.
+    #[test]
+    fn the_record_goes_when_its_channel_ends_before_a_ui() {
+        lua_case("the_record_goes_when_its_channel_ends_before_a_ui", false);
+    }
+
     /// A person whose config defines `WatchGlobal` (or a `:NeovideFocus`) gets theirs back.
     #[test]
     fn a_persons_own_watchglobal_is_put_back() {

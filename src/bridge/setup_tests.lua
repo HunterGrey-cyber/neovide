@@ -275,6 +275,31 @@ function cases.the_record_goes_when_its_ui_leaves()
     assert(cleanup(42) == false, "a cleanup after the UI left acted")
 end
 
+-- A launch that ends after the record and before its UI attaches: nothing reports a UI leaving, so the
+-- record's own look at its channel takes it out once that channel is gone.
+function cases.the_record_goes_when_its_channel_ends_before_a_ui()
+    persons_state()
+    snapshot()
+    local before = snapshot()
+
+    local server = vim.fn.serverstart()
+    local chan = vim.fn.sockconnect("pipe", server, { rpc = true })
+    assert(chan > 0, "a channel to this nvim")
+    session(chan, true)
+    assert(rawget(_G, "__neovide_attach") ~= nil, "the record is made")
+    assert(not vim.wait(800, function()
+        return rawget(_G, "__neovide_attach") == nil
+    end, 50), "the record went while its channel was open")
+
+    vim.fn.chanclose(chan)
+    assert(vim.wait(2000, function()
+        return rawget(_G, "__neovide_attach") == nil
+    end, 50), "the record outlived its channel")
+    vim.fn.serverstop(server)
+    vim.g.termfeatures = nil
+    assert_same(before, snapshot(), "after the channel ended")
+end
+
 local PERSONS_WATCH_GLOBAL = [[
 function! WatchGlobal(variable, callback) abort
   let g:persons_watch = a:variable
