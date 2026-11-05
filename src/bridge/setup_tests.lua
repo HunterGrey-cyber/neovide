@@ -248,6 +248,33 @@ function cases.a_second_attach_replaces_the_forks_autocommands()
     assert_same(before, snapshot(), "after the second attach's cleanup")
 end
 
+-- nvim sets `v:event.chan` for `UILeave`; here a UI's leave is played with that one key.
+local function ui_leave(chan)
+    local real_v = vim.v
+    vim.v = setmetatable({ event = { chan = chan } }, { __index = real_v })
+    local ok, err = pcall(vim.api.nvim_exec_autocmds, "UILeave", {})
+    vim.v = real_v
+    assert(ok, err)
+end
+
+function cases.the_record_goes_when_its_ui_leaves()
+    persons_state()
+    snapshot()
+    local before = snapshot()
+
+    session(42, true)
+    ui_leave(43)
+    assert(rawget(_G, "__neovide_attach") ~= nil, "another UI's leave took the record out")
+    assert(vim.g.neovide == true, "another UI's leave changed the nvim")
+
+    ui_leave(42)
+    assert(rawget(_G, "__neovide_attach") == nil, "the record outlived its UI")
+    -- nvim's own `UILeave` handler sets `g:termfeatures` for any UI; that is not the attach's.
+    vim.g.termfeatures = nil
+    assert_same(before, snapshot(), "after the UI left")
+    assert(cleanup(42) == false, "a cleanup after the UI left acted")
+end
+
 local PERSONS_WATCH_GLOBAL = [[
 function! WatchGlobal(variable, callback) abort
   let g:persons_watch = a:variable

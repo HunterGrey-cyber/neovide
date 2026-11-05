@@ -181,6 +181,13 @@ mod tests {
         lua_case("a_second_attach_replaces_the_forks_autocommands", true);
     }
 
+    /// The record goes with its UI's channel whoever ends it (a hang-up, a `:connect` typed in
+    /// the UI, a lost connection), and another UI leaving changes nothing.
+    #[test]
+    fn the_record_goes_when_its_ui_leaves() {
+        lua_case("the_record_goes_when_its_ui_leaves", false);
+    }
+
     /// A person whose config defines `WatchGlobal` (or a `:NeovideFocus`) gets theirs back.
     #[test]
     fn a_persons_own_watchglobal_is_put_back() {

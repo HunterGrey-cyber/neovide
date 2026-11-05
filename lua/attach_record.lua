@@ -4,7 +4,8 @@
 -- back, so the nvim goes on as it was before the attach.
 --
 -- A second attach before a cleanup keeps the first record, which is the nvim as it was before any of
--- them; the earlier attach's variable watchers are removed, since the new session adds its own.
+-- them; the earlier attach's variable watchers and leave hook are removed, since the new session adds
+-- its own.
 ---@class AttachOptions
 ---@field chan integer
 
@@ -107,6 +108,9 @@ if type(previous) == "table" and type(previous.before) == "table" and type(previ
         unwatch(watcher)
     end
     made.watchers = {}
+    if previous.leave then
+        pcall(vim.api.nvim_del_autocmd, previous.leave)
+    end
 else
     before = {
         globals = neovide_globals(),
@@ -131,7 +135,7 @@ else
     made = { commands = {}, watchers = {}, options = {}, clipboard = false, watch_global = nil }
 end
 
-local attach = { chan = opts.chan, before = before, made = made, torn = false }
+local attach = { chan = opts.chan, before = before, made = made, torn = false, leave = nil }
 
 -- A command of the person's that existed before the attach stays theirs.
 function attach.may_define(name)
@@ -160,15 +164,16 @@ function attach.watch_global_defined()
     made.watch_global = watch_global_listing()
 end
 
--- Undoes what Neovide put in, for this session's channel only, in this order: its augroups, its
--- commands, its variable watchers, the options it set, its clipboard provider, the `g:neovide*`
--- variables, `WatchGlobal`, `_G.neovide`, and this record last. Something the person changed since
+-- Undoes what Neovide put in, for this session's channel only, in this order: the UI's leave hook,
+-- its augroups, its commands, its variable watchers, the options it set, its clipboard provider,
+-- the `g:neovide*` variables, `WatchGlobal`, `_G.neovide`, and this record last. Something the person changed since
 -- (an option set to another value, a command or `WatchGlobal` redefined) is left as it is.
 function attach.cleanup(chan)
     if attach.torn or chan ~= attach.chan or rawget(_G, "__neovide_attach") ~= attach then
         return false
     end
     attach.torn = true
+    pcall(vim.api.nvim_del_autocmd, attach.leave)
 
     for _, name in ipairs(GROUPS) do
         if not before.groups[name] and group_exists(name) then
@@ -225,6 +230,23 @@ function attach.cleanup(chan)
     rawset(_G, "__neovide_attach", nil)
     return true
 end
+
+-- The record goes with this UI's channel however that ends (the host's hang-up, a `:connect` typed
+-- in the UI, a lost connection): nvim reports the leave with the UI's channel. When the host's own
+-- cleanup came first, there is nothing left for this to do.
+attach.leave = vim.api.nvim_create_autocmd("UILeave", {
+    desc = "Neovide: undo the attach when its UI leaves",
+    callback = function()
+        if attach.torn or rawget(_G, "__neovide_attach") ~= attach then
+            return
+        end
+        local event = vim.v.event
+        if type(event) == "table" and event.chan == attach.chan then
+            -- The cleanup deletes this hook.
+            attach.cleanup(attach.chan)
+        end
+    end,
+})
 
 rawset(_G, "__neovide_attach", attach)
 return true
