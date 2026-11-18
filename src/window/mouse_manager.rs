@@ -308,8 +308,9 @@ impl MouseManager {
                 return MessageSelectionEvent::Outside;
             }
 
-            // The strip an embedding application reserves at the right edge is not the editor's.
-            if crate::embed::pointer_in_reserved(f64::from(position.x)) {
+            // What an embedding application reserves around the editor's rectangle, or covers with a
+            // view of its own, is not the editor's.
+            if crate::embed::pointer_outside_editor(f64::from(position.x), f64::from(position.y)) {
                 return MessageSelectionEvent::Outside;
             }
 
@@ -696,12 +697,16 @@ impl MouseManager {
         };
         let hide_mouse_when_typing = self.settings.get::<WindowSettings>().hide_mouse_when_typing;
         let mut overlay_event = OverlayEvent::default();
-        // Buttons and the wheel over the strip an embedding application reserves are not the editor's either. A
-        // press that started in the editor (a drag, a message selection) still gets its release and moves.
+        // Buttons and the wheel outside the editor's rectangle, or over an embedder's view, are not
+        // the editor's either. A press that started in the editor (a drag, a message selection)
+        // still gets its release and moves.
         if matches!(event, WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. })
             && self.drag_details.is_none()
             && self.message_selection.is_none()
-            && crate::embed::pointer_in_reserved(f64::from(self.window_position.x))
+            && crate::embed::pointer_outside_editor(
+                f64::from(self.window_position.x),
+                f64::from(self.window_position.y),
+            )
         {
             return MouseEventResult { overlay_event };
         }

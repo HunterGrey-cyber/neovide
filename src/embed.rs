@@ -75,13 +75,30 @@ pub struct EmbedConfig {
 pub enum EmbedEvent {
     /// Move the keys: to the editor (`true`) or away from it (`false`).
     PaneFocus { editor: bool },
-    /// The reserved strip changed width: lay the window out again.
+    /// The reserved strip or the editor's rectangle changed: lay the window out again.
     Layout,
+}
+
+/// Physical pixels the editor leaves free on each side of the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Insets {
+    pub top: u32,
+    pub left: u32,
+    pub right: u32,
+    pub bottom: u32,
 }
 
 pub trait Embedder {
     /// Physical pixels to keep free at the window's right edge, for the given inner width.
     fn reserved_right(&self, _inner_width_px: u32, _scale_factor: f64) -> u32 { 0 }
+    /// Physical pixels to keep free on each side, for the given inner size: the editor draws in the rectangle left.
+    /// The default keeps only `reserved_right`'s strip, so an embedder that reserves a strip need not know about it.
+    fn reserved(&self, inner_width_px: u32, _inner_height_px: u32, scale_factor: f64) -> Insets {
+        Insets { right: self.reserved_right(inner_width_px, scale_factor), ..Insets::default() }
+    }
+    /// Whether a pointer at this window position (physical pixels from the top left) is the editor's: `false` where
+    /// one of the embedder's own views lies over the editor's rectangle (a float), whose events are not nvim's.
+    fn pointer_is_editors(&self, _x_px: f64, _y_px: f64) -> bool { true }
     /// Whether the editor holds the keys; while it does not, window focus changes are not passed to nvim.
     fn editor_has_keys(&self) -> bool { true }
     /// The window exists: add views to it.
@@ -109,10 +126,11 @@ impl EmbedProxy {
 static CONFIG: OnceLock<EmbedConfig> = OnceLock::new();
 thread_local! {
     static EMBEDDER: RefCell<Option<Rc<dyn Embedder>>> = const { RefCell::new(None) };
-    /// The last layout: where the reserved strip starts, in physical pixels from the window's left edge. One value
-    /// for the process, not one per window: with several windows the latest layout computed decides pointer
-    /// hit-testing in all of them, which is right only while a single window is hosted.
-    static STRIP_LEFT_PX: Cell<Option<f64>> = const { Cell::new(None) };
+    /// The editor's rectangle from the last layout, in physical pixels from the window's top left: its left, top,
+    /// right and bottom edges, `None` while nothing is reserved. One value for the process, not one per window: with
+    /// several windows the latest layout computed decides pointer hit-testing in all of them, which is right only
+    /// while a single window is hosted.
+    static EDITOR_RECT_PX: Cell<Option<(f64, f64, f64, f64)>> = const { Cell::new(None) };
 }
 
 fn with_embedder<T>(f: impl FnOnce(&dyn Embedder) -> T) -> Option<T> {
@@ -125,24 +143,50 @@ pub(crate) fn data_dir() -> Option<PathBuf> { CONFIG.get().and_then(|c| c.data_d
 
 pub(crate) fn config_file() -> Option<PathBuf> { CONFIG.get().and_then(|c| c.config_file.clone()) }
 
-/// The width to keep free at the right edge. Never more than what Neovide's own padding leaves of the window, so
-/// the editor keeps a non-negative width however wide the embedder asks.
-pub(crate) fn reserved_right(
-    inner_width_px: u32,
-    already_padded_px: u32,
-    scale_factor: f64,
-) -> u32 {
-    let Some(wanted) = with_embedder(|e| e.reserved_right(inner_width_px, scale_factor)) else {
-        return 0;
+/// The insets the embedder reserves, each side clamped so the editor keeps a non-negative size after Neovide's own
+/// padding (`already`). Records the editor's rectangle for pointer hit-testing.
+pub(crate) fn reserved(inner_width_px: u32, inner_height_px: u32, already: Insets, scale_factor: f64) -> Insets {
+    let Some(wanted) = with_embedder(|e| e.reserved(inner_width_px, inner_height_px, scale_factor)) else {
+        return Insets::default();
     };
-    let reserved = wanted.min(inner_width_px.saturating_sub(already_padded_px));
-    let left = inner_width_px - reserved;
-    STRIP_LEFT_PX.with(|s| s.set((reserved > 0).then_some(f64::from(left))));
-    reserved
+    let got = clamp_insets(wanted, inner_width_px, inner_height_px, already);
+    EDITOR_RECT_PX.with(|r| r.set(editor_rect(got, inner_width_px, inner_height_px)));
+    got
 }
 
-pub(crate) fn pointer_in_reserved(x_px: f64) -> bool {
-    STRIP_LEFT_PX.with(|s| s.get()).is_some_and(|left| x_px >= left)
+/// `wanted`, each axis cut so that it and Neovide's own padding never take more than the window: the left side
+/// first, then the right from what is left, the top first, then the bottom.
+fn clamp_insets(wanted: Insets, inner_width_px: u32, inner_height_px: u32, already: Insets) -> Insets {
+    let free_w = inner_width_px.saturating_sub(already.left.saturating_add(already.right));
+    let free_h = inner_height_px.saturating_sub(already.top.saturating_add(already.bottom));
+    let left = wanted.left.min(free_w);
+    let right = wanted.right.min(free_w - left);
+    let top = wanted.top.min(free_h);
+    let bottom = wanted.bottom.min(free_h - top);
+    Insets { top, left, right, bottom }
+}
+
+/// The rectangle the insets leave (left, top, right, bottom edges), `None` when nothing is reserved.
+fn editor_rect(got: Insets, inner_width_px: u32, inner_height_px: u32) -> Option<(f64, f64, f64, f64)> {
+    (got != Insets::default()).then(|| {
+        (
+            f64::from(got.left),
+            f64::from(got.top),
+            f64::from(inner_width_px - got.right),
+            f64::from(inner_height_px - got.bottom),
+        )
+    })
+}
+
+fn outside(rect: Option<(f64, f64, f64, f64)>, x_px: f64, y_px: f64) -> bool {
+    rect.is_some_and(|(l, t, r, b)| x_px < l || x_px >= r || y_px < t || y_px >= b)
+}
+
+/// Whether a pointer at this window position is not the editor's: outside its rectangle, or over a view the embedder
+/// placed above it.
+pub(crate) fn pointer_outside_editor(x_px: f64, y_px: f64) -> bool {
+    outside(EDITOR_RECT_PX.with(|r| r.get()), x_px, y_px)
+        || with_embedder(|e| !e.pointer_is_editors(x_px, y_px)).unwrap_or(false)
 }
 
 pub(crate) fn absorb_window_focus() -> bool {
@@ -382,33 +426,42 @@ fn register_for_test(embedder: Rc<dyn Embedder>) {
 #[cfg(test)]
 fn unregister_for_test() {
     EMBEDDER.with(|e| *e.borrow_mut() = None);
-    STRIP_LEFT_PX.with(|s| s.set(None));
+    EDITOR_RECT_PX.with(|r| r.set(None));
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Insets;
+
+    const NONE: Insets = Insets { top: 0, left: 0, right: 0, bottom: 0 };
+    const TEN: Insets = Insets { top: 10, left: 10, right: 10, bottom: 10 };
+
     #[test]
     fn with_no_embedder_every_hook_returns_what_neovide_computes() {
         assert_eq!(super::data_dir(), None);
         assert_eq!(super::config_file(), None);
-        assert_eq!(super::reserved_right(2480, 0, 2.0), 0);
-        assert!(!super::pointer_in_reserved(2000.0));
+        assert_eq!(super::reserved(2480, 1400, NONE, 2.0), NONE);
+        assert!(!super::pointer_outside_editor(2000.0, 10.0));
         assert!(!super::absorb_window_focus());
         assert!(super::close_requested());
     }
 
+    /// An embedder that reserves a right strip only, through `reserved_right` (the default `reserved`
+    /// turns it into insets).
     struct Wide(u32);
     impl super::Embedder for Wide {
         fn reserved_right(&self, _inner: u32, _scale: f64) -> u32 { self.0 }
         fn editor_has_keys(&self) -> bool { false }
     }
 
+    fn right(px: u32) -> Insets { Insets { right: px, ..NONE } }
+
     #[test]
     fn the_reserved_strip_never_leaves_the_editor_less_than_nothing() {
         super::register_for_test(std::rc::Rc::new(Wide(5000)));
         // 2480 px wide, 40 px of Neovide's own padding: at most 2440 px can be reserved.
-        assert_eq!(super::reserved_right(2480, 40, 2.0), 2440);
-        assert!(super::pointer_in_reserved(2479.0));
+        assert_eq!(super::reserved(2480, 1400, Insets { left: 40, ..NONE }, 2.0), right(2440));
+        assert!(super::pointer_outside_editor(2479.0, 10.0));
         assert!(super::absorb_window_focus());
         super::unregister_for_test();
     }
@@ -416,9 +469,10 @@ mod tests {
     #[test]
     fn the_pointer_is_in_the_strip_only_right_of_its_left_edge() {
         super::register_for_test(std::rc::Rc::new(Wide(880)));
-        let _ = super::reserved_right(2480, 0, 2.0); // records the last layout: strip starts at 1600 px
-        assert!(!super::pointer_in_reserved(1599.0));
-        assert!(super::pointer_in_reserved(1600.0));
+        // Records the last layout: the strip starts at 1600 px.
+        let _ = super::reserved(2480, 1400, NONE, 2.0);
+        assert!(!super::pointer_outside_editor(1599.0, 10.0));
+        assert!(super::pointer_outside_editor(1600.0, 10.0));
         super::unregister_for_test();
     }
 
@@ -426,10 +480,53 @@ mod tests {
     fn a_window_that_shrank_below_the_strip_keeps_a_valid_layout() {
         super::register_for_test(std::rc::Rc::new(Wide(880)));
         // 800 px wide with 10 px of Neovide's own padding: the strip takes 790 px, never the 880 asked for.
-        assert_eq!(super::reserved_right(800, 10, 1.0), 790);
-        assert_eq!(super::reserved_right(0, 0, 1.0), 0);
-        assert!(!super::pointer_in_reserved(0.0));
+        assert_eq!(super::reserved(800, 600, right(10), 1.0), right(790));
+        assert_eq!(super::reserved(0, 0, NONE, 1.0), NONE);
+        assert!(!super::pointer_outside_editor(0.0, 0.0));
         super::unregister_for_test();
+    }
+
+    /// An embedder that reserves all four sides, with a view over the editor at x 400-599, y 300-399.
+    struct Framed(Insets);
+    impl super::Embedder for Framed {
+        fn reserved(&self, _w: u32, _h: u32, _scale: f64) -> Insets { self.0 }
+        fn pointer_is_editors(&self, x: f64, y: f64) -> bool {
+            !((400.0..600.0).contains(&x) && (300.0..400.0).contains(&y))
+        }
+    }
+
+    #[test]
+    fn four_sides_leave_a_rectangle_and_the_pointer_is_the_editors_only_inside_it() {
+        let insets = Insets { top: 80, left: 240, right: 600, bottom: 120 };
+        super::register_for_test(std::rc::Rc::new(Framed(insets)));
+        assert_eq!(super::reserved(2400, 1500, NONE, 2.0), insets);
+        // The rectangle is x 240..1800, y 80..1380.
+        for (x, y, outside) in [
+            (240.0, 80.0, false),
+            (1799.0, 1379.0, false),
+            (239.0, 500.0, true),
+            (1800.0, 500.0, true),
+            (1000.0, 79.0, true),
+            (1000.0, 1380.0, true),
+            // The embedder's view over the editor.
+            (450.0, 350.0, true),
+            (650.0, 350.0, false),
+        ] {
+            assert_eq!(super::pointer_outside_editor(x, y), outside, "({x}, {y})");
+        }
+        super::unregister_for_test();
+    }
+
+    #[test]
+    fn each_axis_is_clamped_left_and_top_first() {
+        let wanted = Insets { top: 900, left: 700, right: 700, bottom: 900 };
+        // 1000 x 1200 with 10 px of Neovide's own padding on each side: 980 x 1180 to share.
+        let got = super::clamp_insets(wanted, 1000, 1200, TEN);
+        assert_eq!(got, Insets { top: 900, left: 700, right: 280, bottom: 280 });
+        // Zero, and a window smaller than the padding.
+        assert_eq!(super::clamp_insets(wanted, 0, 0, NONE), NONE);
+        assert_eq!(super::clamp_insets(wanted, 15, 15, TEN), NONE);
+        assert_eq!(super::editor_rect(NONE, 100, 100), None);
     }
 
     /// `run` repeats upstream's startup (`src/main.rs`'s `main`, `preflight` and `setup`) without the handoff, the

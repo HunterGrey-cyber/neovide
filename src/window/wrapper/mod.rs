@@ -127,10 +127,23 @@ fn flush_startup_messages_if_ready(result: &mut DrawCommandResult, neovim_handle
 
 mod embed_focus;
 
-/// The right padding Neovide applies: its own setting plus whatever an embedder reserves, never more than the window.
-fn right_padding(settings_right: u32, left: u32, inner_width_px: u32, scale_factor: f64) -> u32 {
-    settings_right
-        + crate::embed::reserved_right(inner_width_px, left + settings_right, scale_factor)
+/// The padding Neovide applies: its own settings plus whatever an embedder reserves on each side,
+/// never more than the window.
+fn embedded_padding(
+    own: WindowPadding,
+    inner_width_px: u32,
+    inner_height_px: u32,
+    scale_factor: f64,
+) -> WindowPadding {
+    let already =
+        crate::embed::Insets { top: own.top, left: own.left, right: own.right, bottom: own.bottom };
+    let extra = crate::embed::reserved(inner_width_px, inner_height_px, already, scale_factor);
+    WindowPadding {
+        top: own.top + extra.top,
+        left: own.left + extra.left,
+        right: own.right + extra.right,
+        bottom: own.bottom + extra.bottom,
+    }
 }
 
 fn round_or_op<Op: FnOnce(f32) -> f32>(v: f32, op: Op) -> f32 {
@@ -2118,16 +2131,14 @@ impl WinitWindowWrapper {
         // The window's current width, not `saved_inner_size`: `prepare_frame` computes the padding before it
         // stores the new size, and a strip clamped against last frame's wider window would outgrow a window
         // that just shrank.
-        let (inner_width_px, scale_factor) = self
+        let (inner_width_px, inner_height_px, scale_factor) = self
             .routes
             .get(&window_id)
             .map(|route| {
-                (
-                    route.window.winit_window.inner_size().width,
-                    route.window.winit_window.scale_factor(),
-                )
+                let inner = route.window.winit_window.inner_size();
+                (inner.width, inner.height, route.window.winit_window.scale_factor())
             })
-            .unwrap_or((0, 1.0));
+            .unwrap_or((0, 0, 1.0));
 
         #[cfg(not(target_os = "macos"))]
         let (window_padding_top, window_padding_right, window_padding_left) = (
@@ -2150,17 +2161,17 @@ impl WinitWindowWrapper {
             (padding_top, padding_right, padding_left)
         };
 
-        WindowPadding {
-            top: window_padding_top,
-            left: window_padding_left,
-            right: right_padding(
-                window_padding_right,
-                window_padding_left,
-                inner_width_px,
-                scale_factor,
-            ),
-            bottom: window_settings.padding_bottom,
-        }
+        embedded_padding(
+            WindowPadding {
+                top: window_padding_top,
+                left: window_padding_left,
+                right: window_padding_right,
+                bottom: window_settings.padding_bottom,
+            },
+            inner_width_px,
+            inner_height_px,
+            scale_factor,
+        )
     }
 
     pub fn get_focused_route(&self) -> Option<WindowId> {
@@ -2651,10 +2662,12 @@ mod transition_tests {
 
 #[cfg(test)]
 mod embed_padding_tests {
-    use super::right_padding;
+    use super::WindowPadding;
+    use super::embedded_padding;
 
     #[test]
-    fn right_padding_is_the_setting_alone_without_an_embedder() {
-        assert_eq!(right_padding(7, 3, 1000, 2.0), 7);
+    fn padding_is_the_settings_alone_without_an_embedder() {
+        let own = WindowPadding { top: 1, left: 3, right: 7, bottom: 2 };
+        assert_eq!(embedded_padding(own, 1000, 800, 2.0), own);
     }
 }
