@@ -22,6 +22,8 @@ impl WinitWindowWrapper {
             // The same: the frame this event asks for draws the editor again, or nothing while it is
             // hidden.
             EmbedEvent::Visibility => {}
+            // Handled by the application, which holds the event loop's proxy.
+            EmbedEvent::RestartEditor => {}
         }
     }
 

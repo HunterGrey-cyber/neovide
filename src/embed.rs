@@ -79,6 +79,8 @@ pub enum EmbedEvent {
     Layout,
     /// The editor's visibility (`Embedder::editor_shown`) changed: a shown editor draws its current content.
     Visibility,
+    /// Start a new nvim in a window whose editor ended and was kept (`Embedder::editor_ended`).
+    RestartEditor,
 }
 
 /// Physical pixels the editor leaves free on each side of the window.
@@ -105,6 +107,10 @@ pub trait Embedder {
     /// for the window, sets no deadline, and keeps nvim's grid as it is; nvim's redraws are still read, so the first
     /// frame after `EmbedEvent::Visibility` is current.
     fn editor_shown(&self) -> bool { true }
+    /// nvim ended with no session to replace it: `true` keeps the window, cleared, for the embedder's other views
+    /// (it may send `EmbedEvent::RestartEditor` later); `false` closes it as Neovide does. Asked for every such end,
+    /// the quit the embedder itself asked for included: it answers `false` then, or the window outlives the quit.
+    fn editor_ended(&self) -> bool { false }
     /// Whether the editor holds the keys; while it does not, window focus changes are not passed to nvim.
     fn editor_has_keys(&self) -> bool { true }
     /// The window exists: add views to it.
@@ -196,6 +202,8 @@ pub(crate) fn pointer_outside_editor(x_px: f64, y_px: f64) -> bool {
 }
 
 pub(crate) fn editor_shown() -> bool { with_embedder(|e| e.editor_shown()).unwrap_or(true) }
+
+pub(crate) fn editor_ended() -> bool { with_embedder(|e| e.editor_ended()).unwrap_or(false) }
 
 pub(crate) fn absorb_window_focus() -> bool {
     with_embedder(|e| !e.editor_has_keys()).unwrap_or(false)
@@ -453,6 +461,7 @@ mod tests {
         assert!(!super::absorb_window_focus());
         assert!(super::close_requested());
         assert!(super::editor_shown());
+        assert!(!super::editor_ended());
     }
 
     /// An embedder that reserves a right strip only, through `reserved_right` (the default `reserved`

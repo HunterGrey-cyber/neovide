@@ -1900,6 +1900,15 @@ impl WinitWindowWrapper {
             None => None,
         };
 
+        // An embedder may keep the window with its editor ended, and start nvim again later.
+        if transition_error.is_none()
+            && self.routes.contains_key(&window_id)
+            && crate::embed::editor_ended()
+        {
+            self.clear_renderer(window_id);
+            return None;
+        }
+
         if let Some(route) = self.routes.remove(&window_id) {
             let window = route.window.winit_window.clone();
             window.set_visible(false);
@@ -1920,6 +1929,27 @@ impl WinitWindowWrapper {
         }
 
         transition_error
+    }
+
+    /// Starts a new embedded nvim in a window whose editor ended and was kept.
+    pub fn restart_ended_editor(
+        &mut self,
+        window_id: WindowId,
+        proxy: &EventLoopProxy<EventPayload>,
+    ) -> anyhow::Result<()> {
+        let route_id = self.route_id_for_window(window_id).context("no route for the window")?;
+        let grid_size = self
+            .routes
+            .get(&window_id)
+            .map(|route| route.window.renderer.borrow().get_grid_size())
+            .context("no window")?;
+        self.attach_neovim_route(route_id, grid_size, SessionTarget::FreshEmbedded, proxy)?;
+        // The next frame sizes the new nvim to the window: the grid synced last went to the nvim
+        // that ended (a frame after the end resized it, in vain), and the new one starts at its own.
+        if let Some(route) = self.routes.get_mut(&window_id) {
+            route.window.last_synced_grid_size = None;
+        }
+        Ok(())
     }
 
     /// Apply the session-exit decision even before a route has a window. Window

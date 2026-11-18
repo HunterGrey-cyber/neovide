@@ -732,6 +732,21 @@ impl ApplicationHandler<EventPayload> for Application {
             open_files @ UserEvent::OpenFiles { .. } => {
                 self.handle_open_files(event_loop, open_files);
             }
+            UserEvent::Embedder(crate::embed::EmbedEvent::RestartEditor) => {
+                let window_id = match target {
+                    EventTarget::Window(id) => Some(id),
+                    _ => self.window_wrapper.routes.keys().next().copied(),
+                };
+                if let Some(window_id) = window_id {
+                    if let Err(error) =
+                        self.window_wrapper.restart_ended_editor(window_id, &self.proxy)
+                    {
+                        log::error!("restarting the editor: {error:?}");
+                    }
+                    self.ensure_render_state(window_id);
+                    self.mark_should_render_for_window(window_id);
+                }
+            }
             UserEvent::NeovimExited => {
                 let route_id = self.route_id_for_target(target);
                 let Some(route_id) = route_id else {
