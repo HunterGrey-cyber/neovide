@@ -77,6 +77,8 @@ pub enum EmbedEvent {
     PaneFocus { editor: bool },
     /// The reserved strip or the editor's rectangle changed: lay the window out again.
     Layout,
+    /// The editor's visibility (`Embedder::editor_shown`) changed: a shown editor draws its current content.
+    Visibility,
 }
 
 /// Physical pixels the editor leaves free on each side of the window.
@@ -99,6 +101,10 @@ pub trait Embedder {
     /// Whether a pointer at this window position (physical pixels from the top left) is the editor's: `false` where
     /// one of the embedder's own views lies over the editor's rectangle (a float), whose events are not nvim's.
     fn pointer_is_editors(&self, _x_px: f64, _y_px: f64) -> bool { true }
+    /// Whether the editor is shown. While it is not (another view covers it), Neovide prepares and draws no frame
+    /// for the window, sets no deadline, and keeps nvim's grid as it is; nvim's redraws are still read, so the first
+    /// frame after `EmbedEvent::Visibility` is current.
+    fn editor_shown(&self) -> bool { true }
     /// Whether the editor holds the keys; while it does not, window focus changes are not passed to nvim.
     fn editor_has_keys(&self) -> bool { true }
     /// The window exists: add views to it.
@@ -188,6 +194,8 @@ pub(crate) fn pointer_outside_editor(x_px: f64, y_px: f64) -> bool {
     outside(EDITOR_RECT_PX.with(|r| r.get()), x_px, y_px)
         || with_embedder(|e| !e.pointer_is_editors(x_px, y_px)).unwrap_or(false)
 }
+
+pub(crate) fn editor_shown() -> bool { with_embedder(|e| e.editor_shown()).unwrap_or(true) }
 
 pub(crate) fn absorb_window_focus() -> bool {
     with_embedder(|e| !e.editor_has_keys()).unwrap_or(false)
@@ -444,6 +452,7 @@ mod tests {
         assert!(!super::pointer_outside_editor(2000.0, 10.0));
         assert!(!super::absorb_window_focus());
         assert!(super::close_requested());
+        assert!(super::editor_shown());
     }
 
     /// An embedder that reserves a right strip only, through `reserved_right` (the default `reserved`

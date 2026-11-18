@@ -19,6 +19,9 @@ impl WinitWindowWrapper {
             // Nothing to do here: the event marks the window for a frame, and the frame's
             // `prepare_frame` reads the new padding.
             EmbedEvent::Layout => {}
+            // The same: the frame this event asks for draws the editor again, or nothing while it is
+            // hidden.
+            EmbedEvent::Visibility => {}
         }
     }
 

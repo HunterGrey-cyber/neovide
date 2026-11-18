@@ -356,6 +356,11 @@ impl Application {
     }
 
     fn get_event_deadline(&self) -> Option<Instant> {
+        // A hidden editor draws nothing, so it sets no deadline: nvim's next redraw or the show
+        // wakes the loop.
+        if !crate::embed::editor_shown() {
+            return None;
+        }
         self.render_states.values().map(|state| self.get_event_deadline_for(state)).min()
     }
 
@@ -564,6 +569,12 @@ impl Application {
         let now = Instant::now();
 
         for window_id in window_ids {
+            if !crate::embed::editor_shown() {
+                if let Some(state) = self.render_states.get_mut(&window_id) {
+                    state.should_render = ShouldRender::Wait;
+                }
+                continue;
+            }
             let skipped_frame = self
                 .render_states
                 .get(&window_id)
