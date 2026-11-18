@@ -157,8 +157,14 @@ pub(crate) fn config_file() -> Option<PathBuf> { CONFIG.get().and_then(|c| c.con
 
 /// The insets the embedder reserves, each side clamped so the editor keeps a non-negative size after Neovide's own
 /// padding (`already`). Records the editor's rectangle for pointer hit-testing.
-pub(crate) fn reserved(inner_width_px: u32, inner_height_px: u32, already: Insets, scale_factor: f64) -> Insets {
-    let Some(wanted) = with_embedder(|e| e.reserved(inner_width_px, inner_height_px, scale_factor)) else {
+pub(crate) fn reserved(
+    inner_width_px: u32,
+    inner_height_px: u32,
+    already: Insets,
+    scale_factor: f64,
+) -> Insets {
+    let Some(wanted) = with_embedder(|e| e.reserved(inner_width_px, inner_height_px, scale_factor))
+    else {
         return Insets::default();
     };
     let got = clamp_insets(wanted, inner_width_px, inner_height_px, already);
@@ -168,7 +174,12 @@ pub(crate) fn reserved(inner_width_px: u32, inner_height_px: u32, already: Inset
 
 /// `wanted`, each axis cut so that it and Neovide's own padding never take more than the window: the left side
 /// first, then the right from what is left, the top first, then the bottom.
-fn clamp_insets(wanted: Insets, inner_width_px: u32, inner_height_px: u32, already: Insets) -> Insets {
+fn clamp_insets(
+    wanted: Insets,
+    inner_width_px: u32,
+    inner_height_px: u32,
+    already: Insets,
+) -> Insets {
     let free_w = inner_width_px.saturating_sub(already.left.saturating_add(already.right));
     let free_h = inner_height_px.saturating_sub(already.top.saturating_add(already.bottom));
     let left = wanted.left.min(free_w);
@@ -179,7 +190,11 @@ fn clamp_insets(wanted: Insets, inner_width_px: u32, inner_height_px: u32, alrea
 }
 
 /// The rectangle the insets leave (left, top, right, bottom edges), `None` when nothing is reserved.
-fn editor_rect(got: Insets, inner_width_px: u32, inner_height_px: u32) -> Option<(f64, f64, f64, f64)> {
+fn editor_rect(
+    got: Insets,
+    inner_width_px: u32,
+    inner_height_px: u32,
+) -> Option<(f64, f64, f64, f64)> {
     (got != Insets::default()).then(|| {
         (
             f64::from(got.left),
