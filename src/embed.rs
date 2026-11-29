@@ -546,6 +546,8 @@ fn unregister_for_test() {
 }
 
 #[cfg(test)]
+// The command line's parse reads `NEOVIDE_SERVER`, which `cmd_line`'s serial tests set.
+#[serial_test::serial]
 mod tests {
     use super::Insets;
 
