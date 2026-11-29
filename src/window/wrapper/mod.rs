@@ -876,14 +876,9 @@ impl WinitWindowWrapper {
                 WindowEvent::CloseRequested => {
                     tracy_zone!("CloseRequested");
                     // An embedding application may keep the window open, to ask the user first.
-                    if !crate::embed::close_requested() {
+                    if !self.close_asked(window_id) {
                         return false;
                     }
-                    if route.state.editor_ended {
-                        self.close_window_without_editor(window_id);
-                        return false;
-                    }
-                    self.handle_quit(window_id);
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     tracy_zone!("ScaleFactorChanged");
@@ -1924,6 +1919,26 @@ impl WinitWindowWrapper {
         transition_error
     }
 
+    /// A close the person asked for (the close button, an attached window's Quit chord), which the embedder may
+    /// refuse. A kept window whose editor ended has no nvim to quit and is removed; otherwise the session is asked
+    /// to quit. Whether the window is still there with a session asked to quit.
+    pub fn close_asked(&mut self, window_id: WindowId) -> bool {
+        if !crate::embed::close_requested() {
+            return false;
+        }
+        if self.routes.get(&window_id).is_some_and(|route| route.state.editor_ended) {
+            self.close_window_without_editor(window_id);
+            return false;
+        }
+        self.handle_quit(window_id);
+        true
+    }
+
+    /// A window whose editor ended and was kept, for a restart that names no window.
+    pub fn window_with_ended_editor(&self) -> Option<WindowId> {
+        self.routes.iter().find(|(_, route)| route.state.editor_ended).map(|(id, _)| *id)
+    }
+
     /// Ends a kept window whose editor ended (its close, granted by the embedder): nothing is left to quit.
     fn close_window_without_editor(&mut self, window_id: WindowId) {
         let route_id = self.route_id_for_window(window_id);
@@ -1962,6 +1977,8 @@ impl WinitWindowWrapper {
         proxy: &EventLoopProxy<EventPayload>,
     ) -> anyhow::Result<()> {
         let route_id = self.route_id_for_window(window_id).context("no route for the window")?;
+        let ended = self.routes.get(&window_id).is_some_and(|route| route.state.editor_ended);
+        anyhow::ensure!(ended, "the window's editor has not ended");
         let grid_size = self
             .routes
             .get(&window_id)

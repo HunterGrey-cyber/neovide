@@ -389,6 +389,25 @@ function cases.quit_in_attach_mode_closes_the_channel_and_nvim_lives()
     assert(vim.v.dying == 0 and vim.v.exiting == vim.NIL, "nvim is on its way out")
 end
 
+-- Two UIs on one nvim: `g:neovide_channel_id` names the one that attached last. An attached quit
+-- given its own channel closes that one and leaves the other UI's open.
+function cases.attached_quit_closes_its_own_channel_not_the_last_attachers()
+    local address = vim.v.servername ~= "" and vim.v.servername or vim.fn.serverstart()
+    local function is_open(chan)
+        return vim.api.nvim_get_chan_info(chan).id ~= nil
+    end
+    local own = vim.fn.sockconnect("pipe", address, { rpc = true })
+    local last = vim.fn.sockconnect("pipe", address, { rpc = true })
+    vim.g.neovide_channel_id = last
+    load("exit_handler.lua")(true, true, true, own)
+    local closed = vim.wait(2000, function()
+        return not is_open(own)
+    end, 10)
+    assert(closed, "the quitting UI's channel is still open")
+    assert(is_open(last), "the other UI's channel was closed")
+    assert(vim.v.dying == 0 and vim.v.exiting == vim.NIL, "nvim is on its way out")
+end
+
 local run = cases[case]
 assert(run, "no case " .. tostring(case))
 -- A failure is written out here: an error ending a `-l` script is not always printed.

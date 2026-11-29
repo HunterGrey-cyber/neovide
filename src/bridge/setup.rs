@@ -213,6 +213,12 @@ mod tests {
         lua_case("quit_in_attach_mode_closes_the_channel_and_nvim_lives", false);
     }
 
+    /// The attached quit closes the channel it came on, not `g:neovide_channel_id` (the last UI to attach).
+    #[test]
+    fn attached_quit_closes_its_own_channel_not_the_last_attachers() {
+        lua_case("attached_quit_closes_its_own_channel_not_the_last_attachers", false);
+    }
+
     #[derive(Clone)]
     struct Quiet;
 

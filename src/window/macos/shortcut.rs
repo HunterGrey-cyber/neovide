@@ -78,7 +78,10 @@ impl KeyCombo {
         let pressed_key = pressed_character(event);
         let logical_key = event.logical_key.as_ref();
         match self.key {
-            KeyMatch::Char(expected) => pressed_key.is_some_and(|c| c == expected),
+            // Shift is compared with the other modifiers; the character as typed may be upper case.
+            KeyMatch::Char(expected) => {
+                pressed_key.is_some_and(|c| c.eq_ignore_ascii_case(&expected))
+            }
             KeyMatch::Named(expected) => {
                 matches!(logical_key, Key::Named(named) if named == expected)
             }

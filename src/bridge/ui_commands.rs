@@ -735,10 +735,26 @@ impl ParallelCommand {
                 // In attach mode the nvim is not this UI's to quit: the handler closes this UI's
                 // channel instead.
                 let cmdline = settings.get::<CmdLineSettings>();
+                // The channel this request comes on is this UI's own; `g:neovide_channel_id` names
+                // whichever Neovide attached to the nvim last, which may be another UI.
+                let own_channel = if cmdline.attach_mode {
+                    nvim.get_api_info()
+                        .await
+                        .ok()
+                        .and_then(|info| info.first().and_then(Value::as_i64))
+                        .map_or(Value::Nil, Value::from)
+                } else {
+                    Value::Nil
+                };
                 let _ = nvim
                     .exec_lua(
                         include_str!("../../lua/exit_handler.lua"),
-                        call_args![cmdline.server.is_some(), never_force, cmdline.attach_mode],
+                        call_args![
+                            cmdline.server.is_some(),
+                            never_force,
+                            cmdline.attach_mode,
+                            own_channel
+                        ],
                     )
                     .await;
                 Ok(())

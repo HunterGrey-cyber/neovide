@@ -71,7 +71,8 @@ pub struct WindowNavigationState {
     pub focus_return_target: Option<WindowId>,
     ignore_next_focus_gain: bool,
     tab_navigation_hotkeys: TabNavigationHotkeys,
-    /// The menu's Quit chord (`system_quit_hotkey`), which an attached window keeps from nvim.
+    /// The menu's Quit chord (`system_quit_hotkey`, Command-Q when that is turned off), which an attached window
+    /// keeps from nvim.
     quit_hotkey: Option<KeyCombo>,
 }
 
@@ -82,7 +83,8 @@ impl WindowNavigationState {
             focus_return_target: None,
             ignore_next_focus_gain: false,
             tab_navigation_hotkeys: TabNavigationHotkeys::new(settings),
-            quit_hotkey: KeyCombo::parse(&settings.get::<CmdLineSettings>().system_quit_hotkey),
+            quit_hotkey: KeyCombo::parse(&settings.get::<CmdLineSettings>().system_quit_hotkey)
+                .or_else(|| KeyCombo::parse("cmd+q")),
         }
     }
 }
@@ -206,18 +208,15 @@ impl WinitWindowWrapper {
             // An attached window's Quit chord is its close, as the menu's Quit is. The chord comes here as a key,
             // not through the menu, and sent on it would be typed in an nvim that is not this UI's to quit (attach
             // mode maps no `<D-q>`, and an unmapped `<D-q>` is nvim's `q`, which then waits for a register). The
-            // press asks once, as the close button does; its repeats and its release are dropped.
+            // press is the close button's close; its repeats and its release are dropped.
             if crate::embed::attach_configured()
                 && self
                     .window_navigation
                     .quit_hotkey
                     .is_some_and(|combo| combo.matches_key_event(key_event, &modifiers))
             {
-                if key_event.state == ElementState::Pressed
-                    && !key_event.repeat
-                    && crate::embed::close_requested()
-                {
-                    self.handle_quit(window_id);
+                if key_event.state == ElementState::Pressed && !key_event.repeat {
+                    self.close_asked(window_id);
                 }
                 return ShortcutHandling { keyboard_consumed: true, ..Default::default() };
             }

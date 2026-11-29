@@ -721,12 +721,13 @@ impl ApplicationHandler<EventPayload> for Application {
             _ => {}
         }
 
-        let close = matches!(event, WindowEvent::CloseRequested);
+        let had_route = self.window_wrapper.routes.contains_key(&window_id);
         if self.window_wrapper.handle_window_event(window_id, event) {
             self.mark_should_render_for_window(window_id);
         }
-        // A kept window whose editor ended is ended by its close itself (no session will report an exit).
-        if close && !self.window_wrapper.routes.contains_key(&window_id) {
+        // A kept window whose editor ended is ended by its close itself (the close button or an attached window's
+        // Quit chord): no session will report an exit.
+        if had_route && !self.window_wrapper.routes.contains_key(&window_id) {
             self.render_states.remove(&window_id);
             self.exit_if_no_windows_remain(event_loop);
         }
@@ -751,16 +752,16 @@ impl ApplicationHandler<EventPayload> for Application {
             UserEvent::Embedder(crate::embed::EmbedEvent::RestartEditor) => {
                 let window_id = match target {
                     EventTarget::Window(id) => Some(id),
-                    _ => self.window_wrapper.routes.keys().next().copied(),
+                    _ => self.window_wrapper.window_with_ended_editor(),
                 };
                 if let Some(window_id) = window_id {
-                    if let Err(error) =
-                        self.window_wrapper.restart_ended_editor(window_id, &self.proxy)
-                    {
-                        log::error!("restarting the editor: {error:?}");
+                    match self.window_wrapper.restart_ended_editor(window_id, &self.proxy) {
+                        Ok(()) => {
+                            self.ensure_render_state(window_id);
+                            self.mark_should_render_for_window(window_id);
+                        }
+                        Err(error) => log::error!("restarting the editor: {error:?}"),
                     }
-                    self.ensure_render_state(window_id);
-                    self.mark_should_render_for_window(window_id);
                 }
             }
             UserEvent::NeovimExited => {
