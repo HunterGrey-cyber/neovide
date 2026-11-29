@@ -238,6 +238,9 @@ struct RouteState {
     requested_lines: Option<u32>,
     window_padding: WindowPadding,
     is_minimized: bool,
+    /// The window's editor ended and the embedder kept the window (`Embedder::editor_ended`): until a new nvim is
+    /// started in it there is no nvim to quit, so the window's close ends the window itself.
+    editor_ended: bool,
     ime_enabled: bool,
     ime_area: (dpi::PhysicalPosition<u32>, dpi::PhysicalSize<u32>),
     inferred_theme: Option<Theme>,
@@ -254,6 +257,7 @@ impl RouteState {
             requested_lines: None,
             window_padding: WindowPadding { left: 0, right: 0, top: 0, bottom: 0 },
             is_minimized: false,
+            editor_ended: false,
             ime_enabled: false,
             ime_area: Default::default(),
             inferred_theme: None,
@@ -873,6 +877,10 @@ impl WinitWindowWrapper {
                     tracy_zone!("CloseRequested");
                     // An embedding application may keep the window open, to ask the user first.
                     if !crate::embed::close_requested() {
+                        return false;
+                    }
+                    if route.state.editor_ended {
+                        self.close_window_without_editor(window_id);
                         return false;
                     }
                     self.handle_quit(window_id);
@@ -1906,9 +1914,27 @@ impl WinitWindowWrapper {
             && crate::embed::editor_ended()
         {
             self.clear_renderer(window_id);
+            if let Some(route) = self.routes.get_mut(&window_id) {
+                route.state.editor_ended = true;
+            }
             return None;
         }
 
+        self.remove_window_route(window_id);
+        transition_error
+    }
+
+    /// Ends a kept window whose editor ended (its close, granted by the embedder): nothing is left to quit.
+    fn close_window_without_editor(&mut self, window_id: WindowId) {
+        let route_id = self.route_id_for_window(window_id);
+        self.remove_window_route(window_id);
+        if let Some(route_id) = route_id {
+            unregister_route_handler(route_id);
+        }
+    }
+
+    /// Hides and removes a window's route.
+    fn remove_window_route(&mut self, window_id: WindowId) {
         if let Some(route) = self.routes.remove(&window_id) {
             let window = route.window.winit_window.clone();
             window.set_visible(false);
@@ -1927,8 +1953,6 @@ impl WinitWindowWrapper {
         if self.routes.is_empty() {
             self.ui_state = UIState::Initing;
         }
-
-        transition_error
     }
 
     /// Starts a new embedded nvim in a window whose editor ended and was kept.
@@ -1948,6 +1972,7 @@ impl WinitWindowWrapper {
         // that ended (a frame after the end resized it, in vain), and the new one starts at its own.
         if let Some(route) = self.routes.get_mut(&window_id) {
             route.window.last_synced_grid_size = None;
+            route.state.editor_ended = false;
         }
         Ok(())
     }

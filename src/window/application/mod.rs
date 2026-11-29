@@ -721,8 +721,14 @@ impl ApplicationHandler<EventPayload> for Application {
             _ => {}
         }
 
+        let close = matches!(event, WindowEvent::CloseRequested);
         if self.window_wrapper.handle_window_event(window_id, event) {
             self.mark_should_render_for_window(window_id);
+        }
+        // A kept window whose editor ended is ended by its close itself (no session will report an exit).
+        if close && !self.window_wrapper.routes.contains_key(&window_id) {
+            self.render_states.remove(&window_id);
+            self.exit_if_no_windows_remain(event_loop);
         }
         self.schedule_next_event(event_loop);
     }
