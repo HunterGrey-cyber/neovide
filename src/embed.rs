@@ -76,7 +76,8 @@ pub struct EmbedConfig {
 
 /// An nvim the window did not start and must leave as it found it (`CmdLineSettings::attach_mode`): the window's
 /// first request records what Neovide is about to change there (`_G.__neovide_attach`), `ginit.vim` is not run,
-/// nothing maps a quit key, a quit closes the window's channel instead of quitting nvim, Neovide's own clipboard
+/// nothing maps a quit key, a quit closes the window's channel instead of quitting nvim, the Quit chord and the
+/// menu's Quit close the window (on macOS; the chord never reaches nvim as a key), Neovide's own clipboard
 /// provider stays out, a `:connect` or `:restart` typed there is not followed ([`Embedder::attached_session_left`]),
 /// and the window never starts an nvim of its own (`EmbedEvent::RestartEditor`, a new window).
 #[derive(Clone, Debug, PartialEq, Eq)]

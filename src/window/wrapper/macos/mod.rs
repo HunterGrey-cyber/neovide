@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use glamour::Point2;
+use winit::event::ElementState;
 use winit::event::WindowEvent;
 use winit::platform::macos;
 use winit::platform::macos::WindowExtMacOS;
@@ -47,6 +48,7 @@ use crate::window::ForceClickKind;
 use crate::window::MacShortcutCommand;
 use crate::window::application::platform::hide_application;
 use crate::window::macos::native_tabs::native_tab_bar_enabled;
+use crate::window::macos::shortcut::KeyCombo;
 use crate::window::settings::platform::OptionAsMeta;
 
 pub fn create_window_feature(
@@ -69,6 +71,8 @@ pub struct WindowNavigationState {
     pub focus_return_target: Option<WindowId>,
     ignore_next_focus_gain: bool,
     tab_navigation_hotkeys: TabNavigationHotkeys,
+    /// The menu's Quit chord (`system_quit_hotkey`), which an attached window keeps from nvim.
+    quit_hotkey: Option<KeyCombo>,
 }
 
 impl WindowNavigationState {
@@ -78,6 +82,7 @@ impl WindowNavigationState {
             focus_return_target: None,
             ignore_next_focus_gain: false,
             tab_navigation_hotkeys: TabNavigationHotkeys::new(settings),
+            quit_hotkey: KeyCombo::parse(&settings.get::<CmdLineSettings>().system_quit_hotkey),
         }
     }
 }
@@ -198,6 +203,24 @@ impl WinitWindowWrapper {
     ) -> ShortcutHandling {
         if let WindowEvent::KeyboardInput { event: key_event, is_synthetic: false, .. } = event {
             let modifiers = self.keyboard_manager.current_modifiers();
+            // An attached window's Quit chord is its close, as the menu's Quit is. The chord comes here as a key,
+            // not through the menu, and sent on it would be typed in an nvim that is not this UI's to quit (attach
+            // mode maps no `<D-q>`, and an unmapped `<D-q>` is nvim's `q`, which then waits for a register). The
+            // press asks once, as the close button does; its repeats and its release are dropped.
+            if crate::embed::attach_configured()
+                && self
+                    .window_navigation
+                    .quit_hotkey
+                    .is_some_and(|combo| combo.matches_key_event(key_event, &modifiers))
+            {
+                if key_event.state == ElementState::Pressed
+                    && !key_event.repeat
+                    && crate::embed::close_requested()
+                {
+                    self.handle_quit(window_id);
+                }
+                return ShortcutHandling { keyboard_consumed: true, ..Default::default() };
+            }
             if editor_switcher_key_event_matches(key_event, &modifiers) {
                 self.show_editor_switcher();
                 return ShortcutHandling { overlay_consumed: true, ..Default::default() };
