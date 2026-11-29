@@ -94,6 +94,14 @@ define_class!(
     impl QuitHandler {
         #[unsafe(method(quit:))]
         fn quit(&self, _event: &NSEvent) {
+            // An attached window's nvim is not this UI's to quit, and `<D-q>` would be a key typed in it: the quit
+            // closes the window instead, as its close button does.
+            if crate::embed::attach_configured() {
+                if let Some(window) = NSApplication::sharedApplication(self.mtm()).keyWindow() {
+                    window.performClose(None);
+                }
+                return;
+            }
             let handler = require_active_handler();
             send_ui(SerialCommand::Keyboard("<D-q>".into()), &handler);
         }

@@ -148,8 +148,9 @@ pub trait Embedder {
     fn frame_drawn(&self, _render: Duration) {}
     /// The window's close button was pressed: `false` keeps the window (the embedder asks the user first).
     fn close_requested(&self) -> bool { true }
-    /// An attached session's nvim announced it is leaving this UI (`EmbedConfig::attach`). Told before the channel
-    /// closes, so before `editor_ended` is asked for the same end; the window does not follow the move.
+    /// An attached session (`EmbedConfig::attach`) ended after its nvim announced it moves this UI. Told when the
+    /// session ends, before `editor_ended` is asked about that end, once per end; a `:restart` nvim refuses is not
+    /// told. The window does not follow the move.
     fn attached_session_left(&self, _left: AttachedLeft) {}
 }
 
@@ -270,6 +271,11 @@ pub(crate) fn close_requested() -> bool { with_embedder(|e| e.close_requested())
 
 pub(crate) fn attached_session_left(left: AttachedLeft) {
     with_embedder(|e| e.attached_session_left(left));
+}
+
+/// Whether this embedding joins an nvim it did not start (`EmbedConfig::attach`), for code that has no settings.
+pub(crate) fn attach_configured() -> bool {
+    CONFIG.get().is_some_and(|config| config.attach.is_some())
 }
 
 /// Whether the window is attached to an nvim it did not start (`EmbedConfig::attach`), as the settings say.

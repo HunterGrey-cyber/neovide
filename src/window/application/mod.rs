@@ -167,6 +167,9 @@ pub struct Application {
 
     settings: Arc<Settings>,
     clipboard: Option<Arc<Mutex<Clipboard>>>,
+    /// An attached route's announced leave (`:connect`, `:restart`), told to the embedder when the session ends; a
+    /// refused `:restart` drops it, since nvim then goes on with this UI.
+    attached_leaving: FxHashMap<RouteId, (u64, crate::embed::AttachedLeft)>,
 }
 
 impl Application {
@@ -207,6 +210,7 @@ impl Application {
 
             settings,
             clipboard: Some(clipboard),
+            attached_leaving: FxHashMap::default(),
         }
     }
 
@@ -759,6 +763,9 @@ impl ApplicationHandler<EventPayload> for Application {
                     log::warn!("NeovimExited event missing window/route target");
                     return;
                 };
+                if let Some((_, left)) = self.attached_leaving.remove(&route_id) {
+                    crate::embed::attached_session_left(left);
+                }
                 let window_id = self.window_wrapper.window_id_for_route(route_id);
                 let remaining_before = self.window_wrapper.routes.len();
                 if remaining_before <= 1 && window_id.is_some() {
@@ -883,17 +890,28 @@ impl ApplicationHandler<EventPayload> for Application {
                     log::warn!("NeovimTransition event missing window/route target");
                     return;
                 };
-                // An attached nvim that moved this UI is not followed: the server it would reach is not one the
-                // embedder chose. The embedder hears why, and the channel's close then ends the session.
+                // An attached nvim that moves this UI is not followed: the server it would reach is not one the
+                // embedder chose. The leave is kept until the session ends (a `:restart` nvim refuses is no leave),
+                // and the embedder hears it then, before it is asked about the end.
                 if crate::embed::attached(&self.settings) {
-                    log::info!("an attached session left ({request_id}); not followed");
-                    crate::embed::attached_session_left(crate::embed::left_of(&transition));
+                    log::info!(
+                        "an attached session announced a leave ({request_id}); not followed"
+                    );
+                    self.attached_leaving
+                        .insert(route_id, (request_id, crate::embed::left_of(&transition)));
                     return;
                 }
                 self.window_wrapper.queue_session_transition(route_id, request_id, transition);
             }
             UserEvent::NeovimRestartAborted { request_id } => {
                 if let Some(route_id) = self.route_id_for_target(target) {
+                    if self.attached_leaving.get(&route_id).is_some_and(|(id, _)| *id == request_id)
+                    {
+                        log::info!(
+                            "an attached session's restart was refused ({request_id}); it goes on"
+                        );
+                        self.attached_leaving.remove(&route_id);
+                    }
                     self.window_wrapper.cancel_aborted_restart(route_id, request_id);
                 }
             }

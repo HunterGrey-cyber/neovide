@@ -11,7 +11,9 @@ end
 -- closes this UI's channel and the nvim goes on.
 local function detach_handler(is_remote, always_confirm, always_detach)
     if always_detach then
-        vim.fn.chanclose(vim.g.neovide_channel_id)
+        -- The channel this request came over, this UI's own: `g:neovide_channel_id` names whichever Neovide
+        -- attached last.
+        vim.fn.chanclose(vim.api.nvim_get_chan_info(0).id)
         return
     end
     local confirm = always_confirm or vim.g.neovide_confirm_quit or false
