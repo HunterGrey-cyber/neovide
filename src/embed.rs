@@ -69,9 +69,7 @@ pub type SpawnGuard = fn() -> Box<dyn std::any::Any>;
 static SPAWN_GUARD: OnceLock<SpawnGuard> = OnceLock::new();
 
 /// Sets the guard taken across nvim's spawn. Only the first call counts; call it before `run`.
-pub fn set_spawn_guard(guard: SpawnGuard) {
-    let _ = SPAWN_GUARD.set(guard);
-}
+pub fn set_spawn_guard(guard: SpawnGuard) { let _ = SPAWN_GUARD.set(guard); }
 
 /// The embedder's guard for one spawn, if it set one.
 pub(crate) fn spawn_guard() -> Option<Box<dyn std::any::Any>> {
