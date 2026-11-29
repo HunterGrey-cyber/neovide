@@ -61,6 +61,23 @@ const DEFAULT_BACKTRACES_FILE: &str = "neovide_backtraces.log";
 const BACKTRACES_FILE_ENV_VAR: &str = "NEOVIDE_BACKTRACES";
 const REQUEST_MESSAGE: &str = "This is a bug and we would love for it to be reported to https://github.com/neovide/neovide/issues";
 
+/// Taken across the spawn of nvim and dropped right after it. An embedder whose process makes descriptors that no
+/// child may inherit (and cannot make them close-on-exec atomically) sets one, so the spawn waits until no such
+/// descriptor is in the making; plain Neovide sets none.
+pub type SpawnGuard = fn() -> Box<dyn std::any::Any>;
+
+static SPAWN_GUARD: OnceLock<SpawnGuard> = OnceLock::new();
+
+/// Sets the guard taken across nvim's spawn. Only the first call counts; call it before `run`.
+pub fn set_spawn_guard(guard: SpawnGuard) {
+    let _ = SPAWN_GUARD.set(guard);
+}
+
+/// The embedder's guard for one spawn, if it set one.
+pub(crate) fn spawn_guard() -> Option<Box<dyn std::any::Any>> {
+    SPAWN_GUARD.get().map(|guard| guard())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct EmbedConfig {
     /// Replaces Neovide's data directory (window size, backtraces). `None`: Neovide's own.

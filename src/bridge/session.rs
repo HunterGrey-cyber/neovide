@@ -379,8 +379,11 @@ impl NeovimInstance {
         #[cfg(target_os = "windows")]
         let mut cmd = cmd.into_std();
 
-        let mut child =
-            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut child = {
+            // Held across the spawn only, never across an await.
+            let _guard = crate::embed::spawn_guard();
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?
+        };
         let reader_inner = child.stdout.take().ok_or_else(|| Error::other("Can't open stdout"))?;
         let writer_inner = child.stdin.take().ok_or_else(|| Error::other("Can't open stdin"))?;
         let stderr_reader_inner =
