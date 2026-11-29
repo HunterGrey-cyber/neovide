@@ -153,6 +153,28 @@ pub trait Embedder {
     /// session ends, before `editor_ended` is asked about that end, once per end; a `:restart` nvim refuses is not
     /// told. The window does not follow the move.
     fn attached_session_left(&self, _left: AttachedLeft) {}
+    /// An attached session (`EmbedConfig::attach`) is up: connected, set up and attached as the window's UI. Told once
+    /// per launch, before the window exists, with the session's hang-up.
+    fn attached_session_up(&self, _session: AttachedSession) {}
+    /// The attached session could not be set up: the window shows `message` instead of the nvim, and no session of
+    /// this launch comes up.
+    fn attached_start_failed(&self, _message: &str) {}
+}
+
+/// An attached session's hang-up, for any of the embedder's threads: it shuts the window's side of the connection,
+/// whatever nvim is doing (a nvim waiting for a key still sees the client leave), and nvim then takes the window's UI
+/// away as it does for any client that leaves. The window hears that its session ended as it hears any end. Cheap to
+/// clone; every clone closes the same connection, once.
+#[derive(Clone)]
+pub struct AttachedSession(crate::bridge::session::HangUp);
+
+impl AttachedSession {
+    /// Closes the window's connection to the nvim. Idempotent.
+    pub fn hang_up(&self) { self.0.hang_up() }
+
+    /// Whether this side closed the connection ([`AttachedSession::hang_up`]); an end nvim chose itself (`:qa`, a
+    /// `:connect`) leaves it `false`.
+    pub fn hung_up(&self) -> bool { self.0.hung_up() }
 }
 
 #[derive(Clone)]
@@ -272,6 +294,14 @@ pub(crate) fn close_requested() -> bool { with_embedder(|e| e.close_requested())
 
 pub(crate) fn attached_session_left(left: AttachedLeft) {
     with_embedder(|e| e.attached_session_left(left));
+}
+
+pub(crate) fn attached_session_up(hang_up: crate::bridge::session::HangUp) {
+    with_embedder(|e| e.attached_session_up(AttachedSession(hang_up)));
+}
+
+pub(crate) fn attached_start_failed(message: &str) {
+    with_embedder(|e| e.attached_start_failed(message));
 }
 
 /// Whether this embedding joins an nvim it did not start (`EmbedConfig::attach`), for code that has no settings.

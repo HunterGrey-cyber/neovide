@@ -380,6 +380,9 @@ impl WinitWindowWrapper {
     }
 
     fn report_startup_error(&self, proxy: &EventLoopProxy<EventPayload>, message: String) {
+        if crate::embed::attached(&self.settings) {
+            crate::embed::attached_start_failed(&message);
+        }
         self.runtime_tracker.quit_with_code(1, &message);
         let _ = proxy.send_event(EventPayload::all(UserEvent::NeovimLaunchError { message }));
     }
@@ -431,6 +434,12 @@ impl WinitWindowWrapper {
                 return;
             }
         };
+        // The attached session is up (connected, set up, its UI attached): the embedder gets its hang-up.
+        if crate::embed::attached(&self.settings)
+            && let Some(hang_up) = runtime.hang_up_handle()
+        {
+            crate::embed::attached_session_up(hang_up);
+        }
 
         self.route_cores.insert(
             route_id,
