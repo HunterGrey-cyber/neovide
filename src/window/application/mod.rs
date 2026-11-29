@@ -732,6 +732,12 @@ impl ApplicationHandler<EventPayload> for Application {
             open_files @ UserEvent::OpenFiles { .. } => {
                 self.handle_open_files(event_loop, open_files);
             }
+            UserEvent::Embedder(crate::embed::EmbedEvent::RestartEditor)
+                if crate::embed::attached(&self.settings) =>
+            {
+                // The nvim the window is attached to is not its own: an ended attach is never replaced by one.
+                log::warn!("an attached window starts no nvim of its own; the restart is refused");
+            }
             UserEvent::Embedder(crate::embed::EmbedEvent::RestartEditor) => {
                 let window_id = match target {
                     EventTarget::Window(id) => Some(id),
@@ -838,6 +844,11 @@ impl ApplicationHandler<EventPayload> for Application {
                 }
             }
             #[cfg(target_os = "macos")]
+            UserEvent::CreateWindow if crate::embed::attached(&self.settings) => {
+                // A second window would join the attached nvim as one more UI, or start an nvim of its own.
+                log::warn!("an attached window opens no second window");
+            }
+            #[cfg(target_os = "macos")]
             UserEvent::CreateWindow => {
                 let (cwd, args) = self
                     .window_wrapper
@@ -872,6 +883,13 @@ impl ApplicationHandler<EventPayload> for Application {
                     log::warn!("NeovimTransition event missing window/route target");
                     return;
                 };
+                // An attached nvim that moved this UI is not followed: the server it would reach is not one the
+                // embedder chose. The embedder hears why, and the channel's close then ends the session.
+                if crate::embed::attached(&self.settings) {
+                    log::info!("an attached session left ({request_id}); not followed");
+                    crate::embed::attached_session_left(crate::embed::left_of(&transition));
+                    return;
+                }
                 self.window_wrapper.queue_session_transition(route_id, request_id, transition);
             }
             UserEvent::NeovimRestartAborted { request_id } => {

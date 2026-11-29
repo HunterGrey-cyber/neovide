@@ -69,6 +69,35 @@ pub struct EmbedConfig {
     pub config_file: Option<PathBuf>,
     /// The command line handed to Neovide's parser instead of the process's own (argv[0] first).
     pub args: Vec<String>,
+    /// Join an nvim that is already running, in attach mode, instead of starting one. `None` (the default) starts
+    /// the window's own nvim, and a `--server` in `args` keeps upstream's behaviour.
+    pub attach: Option<EmbedAttach>,
+}
+
+/// An nvim the window did not start and must leave as it found it (`CmdLineSettings::attach_mode`): the window's
+/// first request records what Neovide is about to change there (`_G.__neovide_attach`), `ginit.vim` is not run,
+/// nothing maps a quit key, a quit closes the window's channel instead of quitting nvim, Neovide's own clipboard
+/// provider stays out, a `:connect` or `:restart` typed there is not followed ([`Embedder::attached_session_left`]),
+/// and the window never starts an nvim of its own (`EmbedEvent::RestartEditor`, a new window).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbedAttach {
+    /// The nvim's `--listen` address: a unix socket that must be held by this process's own uid, checked on the
+    /// connected socket before any request.
+    pub server: String,
+    /// The longest the session may take to be set up (connected, handshaken, configured and attached): an nvim that
+    /// is busy or waiting for a key fails the launch instead of holding the window's thread.
+    pub setup_within: Duration,
+}
+
+/// Why an attached session ended on nvim's own initiative ([`Embedder::attached_session_left`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachedLeft {
+    /// `:connect {addr}` typed in the nvim: it moved this window's UI to another server and closed this window's
+    /// channel; the nvim keeps running (unless `:connect!` and no other UI). The window does not follow.
+    Connect,
+    /// `:restart` typed in the nvim: it quit as `:qa` does and started a new server, which listens at `addr` when
+    /// nvim named one, with no UI attached. The window does not follow.
+    Restart { addr: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +148,9 @@ pub trait Embedder {
     fn frame_drawn(&self, _render: Duration) {}
     /// The window's close button was pressed: `false` keeps the window (the embedder asks the user first).
     fn close_requested(&self) -> bool { true }
+    /// An attached session's nvim announced it is leaving this UI (`EmbedConfig::attach`). Told before the channel
+    /// closes, so before `editor_ended` is asked for the same end; the window does not follow the move.
+    fn attached_session_left(&self, _left: AttachedLeft) {}
 }
 
 #[derive(Clone)]
@@ -236,9 +268,52 @@ pub(crate) fn frame_drawn(render: Duration) { with_embedder(|e| e.frame_drawn(re
 
 pub(crate) fn close_requested() -> bool { with_embedder(|e| e.close_requested()).unwrap_or(true) }
 
+pub(crate) fn attached_session_left(left: AttachedLeft) {
+    with_embedder(|e| e.attached_session_left(left));
+}
+
+/// Whether the window is attached to an nvim it did not start (`EmbedConfig::attach`), as the settings say.
+pub(crate) fn attached(settings: &Settings) -> bool {
+    let cmdline = settings.get::<cmd_line::CmdLineSettings>();
+    cmdline.attach_mode && cmdline.server.is_some()
+}
+
+/// What an attached session's leaving is reported as.
+pub(crate) fn left_of(transition: &crate::bridge::SessionTransition) -> AttachedLeft {
+    match transition {
+        crate::bridge::SessionTransition::Restart(details) => AttachedLeft::Restart {
+            addr: Some(details.listen_addr.clone()).filter(|addr| !addr.is_empty()),
+        },
+        crate::bridge::SessionTransition::Connect { .. } => AttachedLeft::Connect,
+    }
+}
+
+/// The command line's settings for an attached window: the parsed ones with the server and attach mode set, as the
+/// live harness sets them for an attached pane. `server` is the given address whatever `args` or `NEOVIDE_SERVER`
+/// said; nvim's own arguments, the child environment and the startup-message capture (for an nvim's own start) are
+/// not used.
+fn attach_settings(
+    mut cmdline: cmd_line::CmdLineSettings,
+    attach: &EmbedAttach,
+) -> cmd_line::CmdLineSettings {
+    cmdline.server = Some(attach.server.clone());
+    cmdline.attach_mode = true;
+    cmdline.server_setup_within = Some(attach.setup_within);
+    cmdline.remote_clipboard = false;
+    cmdline.child_env = Vec::new();
+    cmdline.neovim_args = Vec::new();
+    cmdline.startup_message_capture = false;
+    #[cfg(unix)]
+    {
+        cmdline.server_owner = Some(rustix::process::geteuid().as_raw());
+    }
+    cmdline
+}
+
 /// Runs Neovide with the window hosted by the calling application. Returns when the event loop ends.
 pub fn run(config: EmbedConfig, embedder: Rc<dyn Embedder>) -> ExitCode {
     let args = config.args.clone();
+    let attach = config.attach.clone();
     let _ = CONFIG.set(config);
     EMBEDDER.with(|e| *e.borrow_mut() = Some(embedder));
 
@@ -259,6 +334,10 @@ pub fn run(config: EmbedConfig, embedder: Rc<dyn Embedder>) -> ExitCode {
     let config = Config::init();
     if let Err(err) = preflight(&settings, args) {
         return report_startup_error(err, StartupErrorOutput::Stderr);
+    }
+    // Before anything reads the settings to start a session: the window's first session is the attached one.
+    if let Some(attach) = &attach {
+        settings.set(&attach_settings(settings.get::<cmd_line::CmdLineSettings>(), attach));
     }
 
     init_logger();
@@ -477,6 +556,82 @@ mod tests {
         assert!(super::close_requested());
         assert!(super::editor_shown());
         assert!(!super::editor_ended());
+        // Told to no one: nothing to answer.
+        super::attached_session_left(super::AttachedLeft::Connect);
+    }
+
+    fn parsed(args: &[&str]) -> crate::cmd_line::CmdLineSettings {
+        use clap::Parser;
+        crate::cmd_line::CmdLineSettings::try_parse_from(args.iter().copied())
+            .expect("the arguments parse")
+    }
+
+    /// An attached window reaches only the given server, in attach mode, as the live harness's attached pane does:
+    /// whatever the command line said about a server, nvim's arguments or the clipboard.
+    #[test]
+    fn an_attached_window_reaches_only_the_given_server_in_attach_mode() {
+        let attach = super::EmbedAttach {
+            server: "/run/user/1000/nvim.sock".to_owned(),
+            setup_within: std::time::Duration::from_secs(4),
+        };
+        let mut given = parsed(&["neovide", "--server", "/elsewhere.sock", "--", "-u", "NONE"]);
+        given.child_env = vec![("A".to_owned(), "1".to_owned())];
+        let settings = super::attach_settings(given, &attach);
+        assert_eq!(settings.server.as_deref(), Some("/run/user/1000/nvim.sock"));
+        assert!(settings.attach_mode);
+        assert_eq!(settings.server_setup_within, Some(std::time::Duration::from_secs(4)));
+        assert!(
+            !settings.remote_clipboard,
+            "Neovide's clipboard provider stays out of the person's nvim"
+        );
+        assert!(settings.child_env.is_empty());
+        assert!(
+            settings.neovim_args.is_empty(),
+            "nvim's arguments are for an nvim of the window's own"
+        );
+        assert!(!settings.startup_message_capture);
+        #[cfg(unix)]
+        assert_eq!(settings.server_owner, Some(rustix::process::geteuid().as_raw()));
+    }
+
+    /// Only an attach makes a window attached: a `--server` on the command line keeps upstream's behaviour.
+    #[test]
+    fn a_server_on_the_command_line_is_not_an_attach() {
+        assert!(super::EmbedConfig::default().attach.is_none());
+        let settings = crate::settings::Settings::new();
+        settings.set(&parsed(&["neovide", "--server", "/run/user/1000/nvim.sock"]));
+        assert!(!super::attached(&settings), "upstream's --server is Neovide's own window");
+        let mut attached = parsed(&["neovide"]);
+        attached.attach_mode = true;
+        settings.set(&attached);
+        assert!(!super::attached(&settings), "attach mode with no server reaches nothing");
+        attached.server = Some("/run/user/1000/nvim.sock".to_owned());
+        settings.set(&attached);
+        assert!(super::attached(&settings));
+    }
+
+    #[test]
+    fn an_attached_session_that_left_says_why() {
+        use crate::bridge::RestartDetails;
+        use crate::bridge::SessionTransition;
+        let restart = |addr: &str| {
+            SessionTransition::Restart(RestartDetails {
+                listen_addr: addr.to_owned(),
+                channel_config: None,
+            })
+        };
+        assert_eq!(
+            super::left_of(&restart("/run/user/1000/new.sock")),
+            super::AttachedLeft::Restart { addr: Some("/run/user/1000/new.sock".to_owned()) }
+        );
+        assert_eq!(super::left_of(&restart("")), super::AttachedLeft::Restart { addr: None });
+        assert_eq!(
+            super::left_of(&SessionTransition::Connect {
+                address: "/a".to_owned(),
+                previous_address: None
+            }),
+            super::AttachedLeft::Connect
+        );
     }
 
     /// An embedder that reserves a right strip only, through `reserved_right` (the default `reserved`
